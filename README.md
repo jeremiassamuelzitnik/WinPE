@@ -1,19 +1,20 @@
-# WinPE
-De aquí podemos descargar la ISO del WinPE:
-https://drive.google.com/drive/u/1/folders/1-UguLj4tkW2BcDIBZ29IrDS9DHK7s2_b
+Win-Install 1.6.1 - Windows 10/11 installation from WinPE
 
-I. Preparación:
+START HERE: Docs\Win-Install Guide.pdf
 
-  1. Con algun software (Ventoy.net) creamos el medio de instalación con la ISO del WinPE
-  2. Descargar la carpeta _Scripts_.
-  3. La carpeta _Scripts_ la colocamos en la raiz del medio de instalación.
+WARNING: this package can erase disks. Test it on a virtual machine first.
 
-II. Instalación:
+Docs\      Implementation and test guide
+Builder\   New-CustomWinPE.ps1 - builds the bootable ISO or USB drive
+Signing\   Manage-ImageSigning.ps1 - creates keys and signs images
+Media\     Copy the "scripts" folder to the root of the installation media
+Tests\     Automated tests (Pester 4.10.1)
 
-  1. Booteamos con el medio de instalación.
-  2. Verificamos que el equipo esté correctamente conectado a internet.
-  3. Particionamos y formateamos respondiendo las preguntas de disco duro a utilizar y Overprovisioning (opcional).
-  4. Aguardamos que termine la instalación.
+Quick path
+1. Build WinPE with Builder\New-CustomWinPE.ps1.
+2. Prepare the Windows image and, optionally, sign it.
+3. Edit Media\scripts\Win-Install.json.
+4. Copy Media\scripts to the root of the media.
+5. Follow the tests in section 8 of the guide.
 
-
-
+Never copy the private signing key to the installation media.

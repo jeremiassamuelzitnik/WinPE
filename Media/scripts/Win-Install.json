@@ -1,0 +1,59 @@
+﻿{
+  "_help": "Place next to Win-Install.ps1. Names are the script parameters. These values override the script defaults, even when empty. In paths, use / or a double backslash.",
+
+  "_DiskMode": "Menu = ask | Format = ERASE the disk without asking | WindowsOld = move Windows to Windows.old without asking",
+  "DiskMode": "Menu",
+
+  "_ImageSourceOrder": "Order in which the image is looked for: Media, Url, Smb. A source that is not listed is not used. The network is set up only when Url or Smb is reached.",
+  "ImageSourceOrder": ["Media", "Url", "Smb"],
+
+  "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each can be a .wim/.esd file or a folder; a web folder ends in / and needs directory listing enabled.",
+  "_ImageExamples": "/images | http://server/images/ | //server/share/images",
+  "ImagePath": "/sources/install.wim",
+  "ImageUrl": "",
+  "ImageSmbPath": "",
+
+  "_ImageFilter": "Folders only: file name filter, for example win11*.wim",
+  "ImageFilter": "*",
+
+  "_ImageHash": "MD5, SHA1, SHA256, SHA384, or SHA512 (by length). RIPEMD160 requires ImageHashAlgorithm. With a folder, list the hash of every image: [\"...\", \"...\"]. Empty = no verification.",
+  "ImageHash": "",
+  "ImageHashAlgorithm": "Auto",
+
+  "_SignatureMode": "Auto = if there are public keys (*.pub.json) next to the script, require a valid signature or a matching ImageHash | Required = only a valid signature | Off = ignore signatures",
+  "SignatureMode": "Auto",
+  "_ImageSignaturePath": "Signature file or folder: http://server/signatures/ | //server/share/signatures | /signatures (media). Empty = next to the image (install.wim.sig.json).",
+  "ImageSignaturePath": "",
+
+  "_Edition": "Index or name. Required in unattended mode if the image has several editions or comes from a URL.",
+  "ImageIndex": 0,
+  "ImageName": "",
+
+  "_ObfuscatedCredential": "Generate with: Win-Install.ps1 -NewCredential. Empty = no authentication.",
+  "ObfuscatedCredential": "",
+
+  "_SsdOverprovision": "true = leave OverprovisionPercent unpartitioned, only if the disk is an SSD. The menu starts with this value and can change it.",
+  "SsdOverprovision": true,
+  "OverprovisionPercent": 10,
+
+  "_Disk": "-1 = automatic. MultipleDiskPolicy: Abort | PreferSsd",
+  "DiskNumber": -1,
+  "MultipleDiskPolicy": "Abort",
+
+  "_UnattendPath": "Answer file. Name only = next to the script; with a leading / = on the media. Empty = install without it and answer the first boot questions.",
+  "UnattendPath": "unattend.xml",
+
+  "_NetworkOrder": "Order in which the connections are tried: Ethernet, Wifi. One that is not listed is not tried.",
+  "NetworkOrder": ["Ethernet", "Wifi"],
+  "_WifiMode": "Prompt = profiles, then a menu (only with DiskMode Menu) | ProfileOnly = profiles only | Off = no Wi-Fi",
+  "WifiMode": "Prompt",
+  "_WifiProfilePath": "Folder with exported Wi-Fi profiles (*.xml). Name only = next to the script; with a leading / = on the media.",
+  "WifiProfilePath": "wifi",
+
+  "_AutoRestart": "true = restart after RestartDelaySec seconds if everything succeeded | false = do not restart",
+  "AutoRestart": true,
+  "RestartDelaySec": 3,
+
+  "CountdownSec": 10,
+  "ReinstallGuardHours": 12
+}

@@ -1,0 +1,379 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Answer file for Windows 10 and Windows 11 x64. Used with Win-Install.ps1 (UnattendPath).
+  - First startup with no prompts and without creating users.
+  - Enables the built-in administrator account (SID -500) and names it "admin".
+  - Never overwrites a password: if the account already has one, it is kept and Windows asks for it at sign-in.
+    If it has none, Windows goes straight to the desktop.
+  - Installs as if there were no internet: a temporary firewall rule blocks outbound traffic and Windows Update is
+    stopped. Network adapters are never disabled. Everything is restored automatically when OOBE ends.
+  - If anything stays blocked, remove the rule manually as administrator with:
+      netsh advfirewall firewall delete rule name=Win-Install-Block
+  The editable values (name, keyboard, region, and time zone) are at the top of AdminScript, below.
+  Log on the device: %SystemRoot%\Panther\Win-Install-Admin.log
+-->
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Built-in administrator account</Description>
+          <Path>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$x=New-Object xml;$x.Load((Join-Path $env:SystemRoot 'Panther\unattend.xml'));&amp; ([scriptblock]::Create($x.GetElementsByTagName('AdminScript').Item(0).InnerText))"</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>*</ComputerName>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <!-- Applies if the account has a password. If it is blank, AdminScript generates the full set of answers.
+         SkipMachineOOBE and SkipUserOOBE are deprecated, but they are the only way to avoid creating a user without writing the password. -->
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+    </component>
+  </settings>
+  <Extensions xmlns="urn:win-install:unattend">
+    <AdminScript><![CDATA[
+# Configures the built-in administrator account (SID ending in -500).
+# Specialize: runs on first boot, before OOBE. Final: one-time check when OOBE ends.
+param([ValidateSet('Specialize', 'Final', 'LoadOnly')] [string]$Stage = 'Specialize')
+
+# --- Editable values ---
+$AccountName = 'admin'
+$InputLocale = ''        # Keyboard, for example '0409:00000409' or 'en-US'. Empty = the image language default
+$UserLocale  = ''        # Regional format, for example 'en-US'. Empty = the image language default
+$TimeZone    = ''        # For example 'Eastern Standard Time' (list: tzutil /l). Empty = the image default
+$BlockUpdates = $true    # No internet or Windows Update until OOBE ends. $false = normal behavior
+$MaxWaitMinutes = 30     # If OOBE has not ended within this time, internet access is restored anyway
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$LogFile    = "$env:SystemRoot\Panther\Win-Install-Admin.log"
+$ScriptFile = "$env:SystemRoot\Setup\Scripts\Win-Install-Admin.ps1"
+$AnswerFile = "$env:SystemRoot\Panther\Unattend\Unattend.xml"
+$TaskName   = 'Win-Install-Admin'
+$RuleName   = 'Win-Install-Block'            # Temporary firewall rule
+$StateKey   = 'HKLM:\SOFTWARE\Win-Install'   # Exists while anything is left to restore; survives restarts
+$ServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+
+function Write-AdminLog([string]$Message) {
+    Add-Content -LiteralPath $LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Stage, $Message) -Encoding UTF8
+}
+
+function Get-BuiltinAdmin { Get-LocalUser | Where-Object { [string]$_.SID -match '^S-1-5-21-.+-500$' } | Select-Object -First 1 }
+
+function Set-BuiltinAdmin {
+    # Renames and enables the account. Never touches the password. Returns $true if anything had to change.
+    $user = Get-BuiltinAdmin
+    if (-not $user) { throw 'The account with SID -500 was not found.' }
+    $changed = $false
+    if ($user.Name -ne $AccountName) {
+        Rename-LocalUser -SID $user.SID -NewName $AccountName
+        Write-AdminLog "Account '$($user.Name)' renamed to '$AccountName'."
+        $changed = $true
+    }
+    if (-not $user.Enabled) { Enable-LocalUser -SID $user.SID; Write-AdminLog 'Account enabled.'; $changed = $true }
+    Set-LocalUser -SID $user.SID -PasswordNeverExpires $true
+    $changed
+}
+
+function Get-BlankLogonResult {
+    # Windows error code when trying to sign in with a blank password. 0 = success.
+    if (-not ('WinInstall.Logon' -as [type])) {
+        Add-Type -Namespace WinInstall -Name Logon -MemberDefinition @"
+[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
+[DllImport("kernel32.dll")]
+public static extern bool CloseHandle(IntPtr handle);
+"@
+    }
+    $token = [IntPtr]::Zero
+    if ([WinInstall.Logon]::LogonUser($AccountName, '.', '', 2, 0, [ref]$token)) { [void][WinInstall.Logon]::CloseHandle($token); return 0 }
+    [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+}
+
+function Test-BlankPassword {
+    # 1327, 1330, 1385, and 1907: the blank password is correct, but another rule prevents the sign-in. When in doubt, $false: nothing is touched.
+    try { $code = Get-BlankLogonResult } catch { Write-AdminLog "Could not check the password: $($_.Exception.Message)"; return $false }
+    $blank = @(0, 1327, 1330, 1385, 1907) -contains $code
+    Write-AdminLog "Blank password: $blank (code $code)."
+    $blank
+}
+
+function Set-AutoLogon {
+    # A single automatic sign-in, with no password.
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    foreach ($item in @{ AutoAdminLogon = '1'; DefaultUserName = $AccountName; DefaultDomainName = '.'; DefaultPassword = '' }.GetEnumerator()) {
+        Set-ItemProperty -Path $key -Name $item.Key -Value $item.Value -Type String
+    }
+    Set-ItemProperty -Path $key -Name AutoLogonCount -Value 1 -Type DWord
+}
+
+function Get-ImageLanguage {
+    # Language the image was installed with (en-US, es-MX...).
+    $hex = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language').InstallLanguage
+    [Globalization.CultureInfo]::GetCultureInfo([Convert]::ToInt32($hex, 16)).Name
+}
+
+function New-OobeAnswer {
+    # Documented answers for OOBE. Used only if the password is already blank, because AdministratorPassword writes it.
+    $language = Get-ImageLanguage
+    $keyboard = if ($InputLocale) { $InputLocale } else { $language }
+    $region = if ($UserLocale) { $UserLocale } else { $language }
+    $attributes = 'processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"'
+    @"
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" $attributes>
+      <InputLocale>$keyboard</InputLocale>
+      <SystemLocale>$region</SystemLocale>
+      <UILanguage>$language</UILanguage>
+      <UserLocale>$region</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Shell-Setup" $attributes>
+      <UserAccounts>
+        <AdministratorPassword>
+          <Value></Value>
+          <PlainText>true</PlainText>
+        </AdministratorPassword>
+      </UserAccounts>
+      <AutoLogon>
+        <Username>$AccountName</Username>
+        <Enabled>true</Enabled>
+        <LogonCount>1</LogonCount>
+        <Password>
+          <Value></Value>
+          <PlainText>true</PlainText>
+        </Password>
+      </AutoLogon>
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+    </component>
+  </settings>
+</unattend>
+"@
+}
+
+function Get-ServiceStart([string]$Service) {
+    # Current startup type, using the names that sc.exe expects.
+    $config = Get-ItemProperty -Path "$ServiceKey\$Service"
+    $delayed = $config.PSObject.Properties['DelayedAutostart']
+    switch ([int]$config.Start) {
+        2 { if ($delayed -and [int]$delayed.Value -eq 1) { 'delayed-auto' } else { 'auto' } }
+        3 { 'demand' }
+        4 { 'disabled' }
+        default { throw "Unexpected startup type for ${Service}: $($config.Start)" }
+    }
+}
+
+function Set-ServiceStart([string]$Service, [string]$Start) {
+    # Uses sc.exe instead of the registry: Windows does not reread the registry until it restarts.
+    & sc.exe config $Service start= $Start | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config $Service start= $Start returned $LASTEXITCODE." }
+}
+
+function Test-InternetBlock {
+    # Read from the registry so it does not depend on the netsh display language.
+    $rules = Get-ItemProperty -Path "$ServiceKey\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+    [bool]@($rules.PSObject.Properties | Where-Object { [string]$_.Value -like "*|Name=$RuleName|*" }).Count
+}
+
+function Disable-Updates {
+    # Two independent barriers: firewall and services. Restore-Updates undoes them.
+    if (-not (Test-Path -LiteralPath $StateKey)) { New-Item -Path $StateKey -Force | Out-Null }
+    Invoke-Step 'internet block' {
+        # All TCP, plus DNS and QUIC. DHCP keeps working: the device already has an IP address when the rule is removed.
+        & netsh.exe advfirewall firewall delete rule "name=$RuleName" | Out-Null
+        foreach ($filter in @('protocol=TCP'), @('protocol=UDP', 'remoteport=53,443')) {
+            & netsh.exe advfirewall firewall add rule "name=$RuleName" dir=out action=block profile=any enable=yes @filter | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "netsh returned $LASTEXITCODE ($filter)." }
+        }
+        Write-AdminLog 'Internet access temporarily blocked.'
+    }
+    foreach ($service in 'wuauserv', 'UsoSvc') {
+        Invoke-Step "service $service" {
+            $start = Get-ServiceStart $service
+            if ($start -eq 'disabled') { return }
+            Set-ItemProperty -Path $StateKey -Name "Service_$service" -Value $start -Type String
+            try { Set-ServiceStart $service 'disabled' } catch { Remove-ItemProperty -Path $StateKey -Name "Service_$service"; throw }
+            & sc.exe stop $service | Out-Null
+            Write-AdminLog "Service $service temporarily disabled (was: $start)."
+        }
+    }
+}
+
+function Restore-Updates {
+    # Safe to run more than once. Only verified results count as done; anything that fails is retried.
+    if (-not (Test-Path -LiteralPath $StateKey)) { return }
+    $pending = $false
+    try {
+        for ($i = 0; $i -lt 10 -and (Test-InternetBlock); $i++) {
+            if ($i -gt 0) { Start-Sleep -Seconds 2 }
+            & netsh.exe advfirewall firewall delete rule "name=$RuleName" | Out-Null
+        }
+        if (Test-InternetBlock) { throw 'the firewall rule is still active.' }
+        & ipconfig.exe /flushdns | Out-Null
+        Write-AdminLog 'Internet access restored.'
+    } catch { $pending = $true; Write-AdminLog "ERROR restoring internet access: $($_.Exception.Message)" }
+    $state = Get-ItemProperty -Path $StateKey
+    foreach ($service in 'wuauserv', 'UsoSvc') {
+        if (-not ($state -and $state.PSObject.Properties["Service_$service"])) { continue }
+        try {
+            Set-ServiceStart $service $state."Service_$service"
+            Remove-ItemProperty -Path $StateKey -Name "Service_$service"
+            Write-AdminLog "Service $service restored."
+        } catch { $pending = $true; Write-AdminLog "ERROR restoring ${service}: $($_.Exception.Message)" }
+    }
+    if (-not $pending) { Remove-Item -LiteralPath $StateKey -Recurse -Force }
+}
+
+function Enable-NetworkDevice {
+    # Safety net: enables any real adapter that is disabled (code 22), whatever the reason.
+    # Queries Plug and Play because it also sees adapters that Windows has not loaded.
+    for ($i = 0; $i -lt 3; $i++) {
+        $devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Net' AND ConfigManagerErrorCode=22" |
+            Where-Object { $_.PNPDeviceID -notmatch '^(ROOT|SWD)\\' })
+        if ($devices.Count -eq 0) { return }
+        if ($i -gt 0) { Start-Sleep -Seconds 2 }
+        foreach ($device in $devices) {
+            try { Enable-PnpDevice -InstanceId $device.PNPDeviceID -Confirm:$false; Write-AdminLog "Adapter enabled: $($device.Name)." }
+            catch { Write-AdminLog "ERROR enabling $($device.Name): $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Set-QuietFirstLogon {
+    # No animation, no privacy page, and no "Let's finish setting up your device" screen.
+    $values = @(
+        @('HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience', 1),
+        @('HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'EnableFirstLogonAnimation', 0),
+        @('HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE', 'BypassNRO', 1),
+        @('HKU\WinInstallDefault\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement', 'ScoobeSystemSettingEnabled', 0),
+        @('HKU\WinInstallDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize', 'StartupDelayInMSec', 0)
+    )
+    $ErrorActionPreference = 'Continue'
+    & reg.exe load 'HKU\WinInstallDefault' "$env:SystemDrive\Users\Default\NTUSER.DAT" 2>&1 | Out-Null
+    foreach ($value in $values) { & reg.exe add $value[0] /v $value[1] /t REG_DWORD /d $value[2] /f 2>&1 | Out-Null }
+    & reg.exe unload 'HKU\WinInstallDefault' 2>&1 | Out-Null
+}
+
+function Register-FinalCheck {
+    # One-time task: restores internet access and re-enables the account if OOBE disabled it again.
+    # Also runs at sign-in, because 'AtStartup' does not always fire when Windows Fast Startup is on.
+    $xml = New-Object Xml.XmlDocument
+    $xml.Load("$env:SystemRoot\Panther\unattend.xml")
+    [void][IO.Directory]::CreateDirectory((Split-Path -Path $ScriptFile -Parent))
+    [IO.File]::WriteAllText($ScriptFile, $xml.GetElementsByTagName('AdminScript').Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
+    $task = @{
+        TaskName  = $TaskName
+        Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptFile`" -Stage Final"
+        Trigger   = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+        Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+    }
+    Register-ScheduledTask @task -Force | Out-Null
+    Start-ScheduledTask -TaskName $TaskName   # In case there is no restart between this phase and OOBE
+}
+
+function Test-SetupRunning {
+    $setup = Get-ItemProperty -Path 'HKLM:\SYSTEM\Setup'
+    foreach ($name in 'SystemSetupInProgress', 'OOBEInProgress') {
+        if ($setup.PSObject.Properties[$name] -and [int]$setup.$name -ne 0) { return $true }
+    }
+    $false
+}
+
+function Restart-Device { Restart-Computer -Force }
+
+function Test-UserSession {
+    # Desktop of a real user. defaultuser0 is the internal OOBE account and does not count.
+    $owners = @(Get-Process -Name explorer -IncludeUserName -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.UserName })
+    [bool]@($owners | Where-Object { $_ -and $_ -notmatch '(^|\\)defaultuser\d+$' }).Count
+}
+
+function Wait-SetupEnd {
+    # $true when OOBE has ended: a desktop is present, or Windows reports it in three consecutive readings.
+    # Uses a stopwatch instead of the clock: the time can change during installation.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $ready = 0
+    while ($watch.Elapsed.TotalMinutes -lt $MaxWaitMinutes) {
+        if (Test-UserSession) { return $true }
+        if (Test-SetupRunning) { $ready = 0 } else { $ready++ }
+        if ($ready -ge 3) { return $true }
+        Start-Sleep -Seconds 2
+    }
+    $false
+}
+
+function Invoke-Step([string]$Name, [scriptblock]$Action) {
+    # A failed step is logged and does not prevent the next ones from running.
+    try { & $Action } catch { Write-AdminLog "ERROR in ${Name}: $($_.Exception.Message)" }
+}
+
+function Invoke-Specialize {
+    Invoke-Step 'final check' { Register-FinalCheck }
+    Invoke-Step 'first sign-in' { Set-QuietFirstLogon }
+    # Blocks only if the task that undoes the block was registered.
+    if ($BlockUpdates -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+        Invoke-Step 'update block' { Disable-Updates }
+    }
+    if ($TimeZone) { Invoke-Step 'time zone' { & tzutil.exe /s $TimeZone | Out-Null } }
+    Invoke-Step 'account' {
+        [void](Set-BuiltinAdmin)
+        if (Test-BlankPassword) {
+            Set-AutoLogon
+            # This folder takes precedence over Panther\unattend.xml in the next phase.
+            [void][IO.Directory]::CreateDirectory((Split-Path -Path $AnswerFile -Parent))
+            [IO.File]::WriteAllText($AnswerFile, (New-OobeAnswer), (New-Object Text.UTF8Encoding($false)))
+            Write-AdminLog 'Automatic sign-in prepared.'
+        } else { Write-AdminLog 'The account keeps its password: Windows will ask for it at sign-in.' }
+    }
+}
+
+function Invoke-Final {
+    $wait = @{ Finished = $false }
+    Invoke-Step 'OOBE wait' { $wait.Finished = Wait-SetupEnd }
+    # Always restores, even if the wait timed out: the device must not be left without a network connection.
+    Invoke-Step 'restore' { Restore-Updates }
+    Invoke-Step 'network adapters' { Enable-NetworkDevice }
+    if (-not $wait.Finished) { Write-AdminLog 'OOBE did not end. This check will run again at the next startup or sign-in.'; return }
+    $result = @{ Changed = $false; Blank = $false }
+    Invoke-Step 'account' { $result.Changed = Set-BuiltinAdmin; $result.Blank = Test-BlankPassword }
+    if ($result.Blank -and -not $result.Changed) {
+        # The first sign-in creates the profile and can take a while.
+        for ($i = 0; $i -lt 60 -and -not (Test-UserSession); $i++) { Start-Sleep -Seconds 5 }
+    }
+    $restart = ($result.Changed -or $result.Blank) -and -not (Test-UserSession)
+    if ($restart -and $result.Blank) { Invoke-Step 'automatic sign-in' { Set-AutoLogon } }
+    Write-AdminLog "Finished. Changes: $($result.Changed). Blank password: $($result.Blank). Restart: $restart."
+    # Deleted before restarting: there is never more than one restart.
+    $files = @($AnswerFile)
+    if (-not (Test-Path -LiteralPath $StateKey)) { $files += $ScriptFile }
+    Invoke-Step 'cleanup' { Remove-Item -LiteralPath $files -Force -ErrorAction SilentlyContinue }
+    # If anything could not be restored, the task is kept so it can try again.
+    if (Test-Path -LiteralPath $StateKey) { Write-AdminLog 'Restore pending: the task will run again.' }
+    else { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false }
+    if ($restart) { Restart-Device; return }
+    if ($BlockUpdates) { & sc.exe start UsoSvc | Out-Null }   # Windows Update available without waiting for a restart
+}
+
+switch ($Stage) { 'Specialize' { Invoke-Specialize } 'Final' { Invoke-Final } }
+]]></AdminScript>
+  </Extensions>
+</unattend>

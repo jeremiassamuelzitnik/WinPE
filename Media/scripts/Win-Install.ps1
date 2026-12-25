@@ -1,0 +1,2200 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Installs Windows from WinPE by applying a WIM or ESD. Run by the WinPE image built with New-CustomWinPE.ps1.
+
+.DESCRIPTION
+    1. Excludes the installation media: it is never formatted. If it is not found, setup continues (the image can come from a URL or SMB)
+       and rules out any disk that could be the media. It stops only if there is no other disk to install to.
+       If the script is on an internal disk that is not the boot disk, it copies itself to RAM (with its JSON and unattend.xml)
+       and runs from there, so that disk can be used as the target (RelocateScript).
+    2. Looks for the image in the order set in ImageSourceOrder (by default: installation media, URL with curl, and SMB).
+       The network (wired or Wi-Fi) is set up only if a network source is needed. The image is checked before touching the disk.
+    3. Prepares the disk: full format, move to Windows.old, or a menu for manual partitioning.
+    4. If the image is remote, downloads it to the prepared Windows partition, never to the media.
+    5. Verifies the hash, applies the image, and configures UEFI boot and the recovery partition.
+
+    IMAGE SIGNATURE: if there are public keys (*.pub.json) next to this script, the image must have a valid signature
+    (install.wim.sig.json, next to the image or in ImageSignaturePath) or match ImageHash. See SignatureMode.
+    Keys and signatures are created with Manage-ImageSigning.ps1.
+
+    CONFIGURATION: WinPE calls this script without parameters. Values are taken, from highest to lowest priority, from:
+    the command line, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
+    In the JSON file, paths can be written with / instead of \\.
+
+    Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
+    Version     : 1.6.1 (2026-12-25)
+    Author      : <fill in>
+
+    Exit codes:
+        0      Success
+        10000  Unhandled error
+        10001  Invalid environment (not WinPE, not UEFI, or missing tools)
+        10002  Invalid configuration
+        10003  Another instance is already running
+        10004  (unused since version 1.2.0)
+        10005  No valid target disk (for example, the only disk is the installation media)
+        10006  Several possible targets and none was specified
+        10007  The selected disk changed or is no longer safe
+        10008  No image available
+        10009  Hash mismatch
+        10010  Invalid image, index, or edition
+        10011  Partitioning or formatting failed
+        10012  Moving to Windows.old failed
+        10013  Downloading or copying the image failed
+        10014  Applying the image failed
+        10015  Boot configuration failed
+        10016  Not enough space
+        10017  Volume locked by BitLocker
+        10018  Canceled by the user
+        10019  This computer was installed very recently (reinstall loop protection)
+        10020  Image signature missing or not valid
+
+.EXAMPLE
+    .\Win-Install.ps1
+    Uses Win-Install.json. Without configuration, shows the menu and looks for \sources\install.wim on the media.
+
+.EXAMPLE
+    .\Win-Install.ps1 -NewCredential
+    Prompts for a user name and password and shows the text for ObfuscatedCredential. Run it on the administrator's computer.
+
+.EXAMPLE
+    .\Win-Install.ps1 -DiskMode Format -ImageUrl https://server/win11.wim -ImageIndex 1
+    Unattended: ERASES the internal disk and leaves 10% unpartitioned if it is an SSD.
+
+.EXAMPLE
+    .\Win-Install.ps1 -WhatIf
+    In WinPE: runs every check and shows the plan, without making changes.
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    # Menu: asks. Format: erases the whole disk without asking. WindowsOld: keeps the data and moves Windows to Windows.old without asking.
+    [ValidateSet('Menu', 'Format', 'WindowsOld')]
+    [string]$DiskMode = 'Menu',
+
+    # --- Image ---
+    # Order in which the sources are tried. The first one available is used and the rest are fallbacks. A source that is not listed is not used.
+    [ValidateSet('Media', 'Url', 'Smb')]
+    [string[]]$ImageSourceOrder = @('Media', 'Url', 'Smb'),
+
+    # Empty = do not use that source.
+    # Path on the installation media, without a drive letter. A .wim/.esd file, or a folder (its images are listed).
+    [ValidatePattern('^$|^[^:*?"<>|]+$')]
+    [string]$ImagePath = '\sources\install.wim',
+
+    # http(s) URL of a file or a folder (ending in /, with directory listing enabled on the server).
+    # The certificate is not validated: sign the image or set ImageHash.
+    [ValidatePattern('^$|^https?://\S+$')]
+    [string]$ImageUrl = '',
+
+    # \\server\share\folder\image.wim, or just the folder.
+    [ValidatePattern('^$|^[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/].*)?$')]
+    [string]$ImageSmbPath = '',
+
+    # File name filter used when a folder is specified, for example 'win11*.wim'.
+    [ValidateNotNullOrEmpty()]
+    [string]$ImageFilter = '*',
+
+    # Image hash. If images differ (several sources or a folder), list several hashes: one match is enough.
+    [ValidatePattern('^$|^([0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})$')]
+    [string[]]$ImageHash = @(),
+
+    # Auto infers it from the length (40 characters = SHA1). RIPEMD160 exists only in PowerShell 5.1.
+    [ValidateSet('Auto', 'MD5', 'SHA1', 'RIPEMD160', 'SHA256', 'SHA384', 'SHA512')]
+    [string]$ImageHashAlgorithm = 'Auto',
+
+    # Auto: with public keys next to the script, the image needs a valid signature or a matching ImageHash; without keys, only ImageHash is used.
+    # Required: only a valid signature is accepted. Off: signatures are ignored.
+    [ValidateSet('Auto', 'Required', 'Off')]
+    [string]$SignatureMode = 'Auto',
+
+    # Signature file, or folder with the signature files: http(s) URL, \\server\share\folder, or path. Name only: next to the script;
+    # with a leading \: on the media. Empty = next to the image, with the same name plus .sig.json.
+    [ValidatePattern('^$|^https?://\S+$|^([A-Za-z]:)?[^:*?"<>|]+$')]
+    [string]$ImageSignaturePath = '',
+
+    # Public key files, always next to the script. There can be several, for example during a key rotation.
+    [ValidatePattern('^[^\\/:"<>|]+$')]
+    [string]$PublicKeyFilter = '*.pub.json',
+
+    # Edition: by index or by name (wildcards allowed, for example 'Windows 11 Pro'). 0 and empty = the only one, or ask.
+    [ValidateRange(0, 99)]
+    [int]$ImageIndex = 0,
+    [string]$ImageName = '',
+
+    # Obfuscated user name and password for the URL and SMB, generated with -NewCredential. Empty = no authentication.
+    [string]$ObfuscatedCredential = '',
+
+    # Obfuscation key. Must be the same when generating and installing. This is NOT secure encryption: it travels with the script.
+    [ValidateNotNullOrEmpty()]
+    [string]$ObfuscationKey = 'Win-Install-2026',
+
+    # Leaves a percentage of the disk unpartitioned, only if it is confirmed to be an SSD. The menu starts with this value and can change it.
+    [bool]$SsdOverprovision = $true,
+    [ValidateRange(1, 50)]
+    [int]$OverprovisionPercent = 10,
+
+    # Target disk (Get-Disk). -1 = automatic.
+    [ValidateRange(-1, 99)]
+    [int]$DiskNumber = -1,
+
+    # Unattended mode with several valid disks. Abort: stops. PreferSsd: NVMe, then SSD, then the smallest.
+    [ValidateSet('Abort', 'PreferSsd')]
+    [string]$MultipleDiskPolicy = 'Abort',
+
+    # Bus types allowed as a target. For eMMC devices, add 'SD' and 'MMC'. The media is always excluded.
+    [ValidateSet('NVMe', 'SATA', 'ATA', 'RAID', 'SAS', 'SCSI', 'UFS', 'SD', 'MMC')]
+    [string[]]$AllowedBusType = @('NVMe', 'SATA', 'ATA', 'RAID', 'SAS', 'SCSI', 'UFS'),
+
+    # Optional answer file (unattend.xml). Name only: next to the script. With a leading \: on the media. A full path also works.
+    # Not specified: the unattend.xml next to the script is used, if there is one. To skip it, set it to empty in the JSON file.
+    [ValidatePattern('^$|^([A-Za-z]:)?[\\/]?[^:*?"<>|]+\.xml$')]
+    [string]$UnattendPath = '',
+
+    # Auto: bcdboot decides. CA2023: forces the files signed with Windows UEFI CA 2023 (bcdboot /bootex).
+    [ValidateSet('Auto', 'CA2023')]
+    [string]$BootSignature = 'Auto',
+
+    # Seconds to cancel before erasing in unattended mode. 0 = no wait.
+    [ValidateRange(0, 300)]
+    [int]$CountdownSec = 10,
+
+    # In unattended mode, do not reinstall a computer installed less than this many hours ago (the firmware booted from USB again). 0 = disabled.
+    [ValidateRange(0, 720)]
+    [int]$ReinstallGuardHours = 12,
+
+    # Restart when done, only if the installation completed without errors. $false = stay in WinPE.
+    [bool]$AutoRestart = $true,
+    # Seconds to wait before restarting.
+    [ValidateRange(0, 300)]
+    [int]$RestartDelaySec = 3,
+
+    # Partition sizes (MB). RecoveryPartitionMB 0 = no recovery partition.
+    [ValidateRange(260, 4096)] [int]$EfiPartitionMB = 300,
+    [ValidateRange(16, 128)] [int]$MsrPartitionMB = 16,
+    [ValidateRange(0, 8192)] [int]$RecoveryPartitionMB = 1024,
+
+    # Minimum target size and free space required after applying the image (GB).
+    [ValidateRange(20, 2000)] [int]$MinimumTargetGB = 50,
+    [ValidateRange(1, 500)] [int]$FreeSpaceMarginGB = 5,
+
+    # --- Network: used only if a network source is needed ---
+    # Order in which the connections are tried. The first one that gets an IP address is used. One that is not listed is not tried.
+    [ValidateSet('Ethernet', 'Wifi')]
+    [string[]]$NetworkOrder = @('Ethernet', 'Wifi'),
+
+    # Prompt: profiles, then a menu to choose the network (only with DiskMode Menu). ProfileOnly: profiles only. Off: no Wi-Fi.
+    [ValidateSet('Prompt', 'ProfileOnly', 'Off')]
+    [string]$WifiMode = 'Prompt',
+
+    # Folder with exported profiles (netsh wlan export profile key=clear). They contain the password in plain text.
+    # Name only: next to the script. With a leading \: on the media.
+    [ValidatePattern('^([A-Za-z]:)?[^:*?"<>|]+$')]
+    [string]$WifiProfilePath = 'wifi',
+
+    # Seconds to wait for an IP address.
+    [ValidateRange(5, 600)] [int]$EthernetTimeoutSec = 25,
+    [ValidateRange(5, 600)] [int]$WifiTimeoutSec = 40,
+
+    [ValidateRange(1, 50)] [int]$DownloadRetry = 5,
+    [ValidateRange(5, 300)] [int]$ConnectTimeoutSec = 30,
+    # Maximum time to check that the image is available at the URL or SMB path, per source.
+    [ValidateRange(3, 60)] [int]$ImageCheckTimeoutSec = 8,
+
+    # Root folders that belong to Windows and go to Windows.old. Everything else stays where it is.
+    [ValidateNotNullOrEmpty()]
+    [string[]]$WindowsFolder = @(
+        'Windows', 'Users', 'Program Files', 'Program Files (x86)', 'ProgramData', 'PerfLogs', 'Recovery',
+        'Documents and Settings', '$WinREAgent', '$WINDOWS.~BT', '$Windows.~WS', '$GetCurrent', '$SysReset'
+    ),
+
+    # Copy the script to RAM if it is on an internal disk, so that disk can be formatted. $false = protect it as media.
+    [bool]$RelocateScript = $true,
+
+    # Empty = Win-Install.json next to the script.
+    [string]$ConfigPath = '',
+
+    # Folder for the logs. Empty = logs subfolder next to the script.
+    [string]$LogPath = '',
+
+    # Generates the text for -ObfuscatedCredential and exits.
+    [switch]$NewCredential
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:ExitCode = 0
+$script:LogFile = $null
+$script:CurlExe = 'curl.exe'
+$script:Credential = $null
+$script:TrustedKey = @()          # Public keys found next to the script
+$script:ChosenName = ''          # Edition chosen in the menu, to avoid asking twice
+$script:OldState = $null          # Move to Windows.old in progress, so it can be undone
+$script:EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+$script:BasicType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
+
+#region General functions
+function Write-InstallLog {
+    param(
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string]$Message,
+        [ValidateSet('INFO', 'OK', 'WARN', 'ERROR', 'DEBUG')] [string]$Level = 'INFO'
+    )
+    if ($script:LogFile) {
+        Add-Content -LiteralPath $script:LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message) -Encoding UTF8 -WhatIf:$false -Confirm:$false
+    }
+    if ($Level -ne 'DEBUG') {
+        $color = switch ($Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { 'Gray' } }
+        Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message) -ForegroundColor $color
+    }
+}
+
+function Stop-Install {
+    # Aborts with a defined exit code.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([Parameter(Mandatory = $true)] [int]$Code, [Parameter(Mandatory = $true)] [string]$Message)
+    $script:ExitCode = $Code
+    throw $Message
+}
+
+function Import-InstallConfig {
+    # Returns the JSON values. Fails on unknown names to catch typos.
+    param([string]$Path, [string[]]$AllowedName)
+    $values = @{}
+    try { $json = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { Stop-Install -Code 10002 -Message "Could not read $Path. In JSON, backslashes must be doubled (\\); / also works. Details: $($_.Exception.Message)" }
+    if (-not $json) { return $values }
+    foreach ($property in $json.PSObject.Properties) {
+        if ($property.Name.StartsWith('_')) { continue }   # Comments
+        if ($AllowedName -notcontains $property.Name) { Stop-Install -Code 10002 -Message "Unknown parameter in ${Path}: $($property.Name)" }
+        if ($null -eq $property.Value) { continue }
+        foreach ($item in @($property.Value)) {
+            # A single backslash can silently become a control character ("\new" -> line break).
+            if ($item -is [string] -and $item -match '[\x00-\x1F]') {
+                Stop-Install -Code 10002 -Message "$($property.Name) contains a control character. Use \\ or / in JSON paths."
+            }
+        }
+        $values[$property.Name] = $property.Value
+    }
+    $values
+}
+
+function Get-ObfuscationKeyByte {
+    param([Parameter(Mandatory = $true)] [string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { , $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) } finally { $sha.Dispose() }
+}
+
+function ConvertTo-ObfuscatedCredential {
+    param([Parameter(Mandatory = $true)] [Management.Automation.PSCredential]$Credential, [string]$Key)
+    $text = "{0}`n{1}" -f $Credential.UserName, $Credential.GetNetworkCredential().Password
+    $secure = New-Object Security.SecureString
+    foreach ($char in $text.ToCharArray()) { $secure.AppendChar($char) }
+    ConvertFrom-SecureString -SecureString $secure -Key (Get-ObfuscationKeyByte -Text $Key)
+}
+
+function ConvertFrom-ObfuscatedCredential {
+    param([Parameter(Mandatory = $true)] [string]$Text, [string]$Key)
+    try {
+        $secure = ConvertTo-SecureString -String $Text -Key (Get-ObfuscationKeyByte -Text $Key)
+        $parts = (New-Object Net.NetworkCredential('', $secure)).Password -split "`n", 2
+        if ($parts.Count -ne 2 -or -not $parts[0]) { throw 'invalid content' }
+    } catch { Stop-Install -Code 10002 -Message 'ObfuscatedCredential could not be read. Generate it again with -NewCredential and the same ObfuscationKey.' }
+    $password = New-Object Security.SecureString
+    foreach ($char in $parts[1].ToCharArray()) { $password.AppendChar($char) }
+    New-Object Management.Automation.PSCredential($parts[0], $password)
+}
+
+function Invoke-Tool {
+    # Runs a tool and writes its output to the log.
+    param([Parameter(Mandatory = $true)] [string]$FilePath, [string[]]$ArgumentList = @())
+    Write-InstallLog -Level DEBUG -Message ('> {0} {1}' -f $FilePath, ($ArgumentList -join ' '))
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& $FilePath @ArgumentList 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+    } catch {
+        $output = @($_.Exception.Message); $code = -1
+    } finally { $ErrorActionPreference = $previous }
+    foreach ($line in $output) { if ($line.Trim()) { Write-InstallLog -Level DEBUG -Message "    $line" } }
+    New-Object psobject -Property @{ ExitCode = $code; Output = $output }
+}
+
+function Invoke-ConsoleTool {
+    # Runs a tool showing its progress on screen. Returns the exit code.
+    param([Parameter(Mandatory = $true)] [string]$FilePath, [string[]]$ArgumentList = @())
+    $quoted = @($ArgumentList | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } })
+    Write-InstallLog -Level DEBUG -Message ('> {0} {1}' -f $FilePath, ($quoted -join ' '))
+    $process = Start-Process -FilePath $FilePath -ArgumentList $quoted -NoNewWindow -Wait -PassThru
+    Write-Host ''
+    $process.ExitCode
+}
+
+function Read-Choice {
+    # Asks until it gets one of the valid options.
+    param([string]$Prompt, [string[]]$Valid)
+    while ($true) {
+        $answer = ([string](Read-Host $Prompt)).Trim()
+        if ($Valid -contains $answer) { return $answer.ToUpperInvariant() }
+        Write-Host "  Invalid option. Options: $($Valid -join ', ')" -ForegroundColor Yellow
+    }
+}
+
+function Confirm-ByWord {
+    param([string]$Message, [string]$Word)
+    Write-Host ''
+    Write-Host "  $Message" -ForegroundColor Yellow
+    ([string](Read-Host "  Type $Word to continue, or press Enter to go back")).Trim() -eq $Word
+}
+
+function Wait-Countdown {
+    # Returns $false if a key is pressed.
+    param([int]$Seconds)
+    if ($Seconds -le 0) { return $true }
+    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { Write-InstallLog -Level DEBUG -Message 'Console without an interactive keyboard.' }
+    for ($left = $Seconds; $left -gt 0; $left--) {
+        Write-Host ("`r  Starting in {0,3} s. Press any key to cancel. " -f $left) -ForegroundColor Yellow -NoNewline
+        Start-Sleep -Seconds 1
+        try { if ([Console]::KeyAvailable) { [void][Console]::ReadKey($true); Write-Host ''; return $false } } catch { continue }
+    }
+    Write-Host ''
+    $true
+}
+#endregion
+
+#region Disks and installation media protection
+function Get-BootSourceLetter {
+    # Drive WinPE booted from. wpeutil writes it to the registry when it can identify it.
+    $wpeutil = Join-Path $env:SystemRoot 'System32\wpeutil.exe'
+    if (Test-Path -LiteralPath $wpeutil) { [void](Invoke-Tool -FilePath $wpeutil -ArgumentList 'UpdateBootInfo') }
+    $control = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -ErrorAction SilentlyContinue
+    if ($control -and $control.PSObject.Properties['PEBootRamdiskSourceDrive']) { ([string]$control.PEBootRamdiskSourceDrive) }
+}
+
+function Test-NetworkBoot {
+    # WinPE booted through PXE/WDS: there is no local media.
+    $control = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -ErrorAction SilentlyContinue
+    [bool]($control -and $control.PSObject.Properties['PEBootServerName'] -and $control.PEBootServerName)
+}
+
+function Find-BootMediaLetter {
+    # Removable drives or CD/ISO with \sources\boot.wim. Internal disks do not count: they may hold a copy.
+    foreach ($logical in @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue)) {
+        $letter = ([string]$logical.DeviceID).TrimEnd(':')
+        if (-not (Test-VolumeFile -Letter $letter -Path '\sources\boot.wim')) { continue }
+        if (@(2, 5) -contains [int]$logical.DriveType) { $letter; continue }
+        $drive = Resolve-DriveLetter -Letter $letter
+        if ($drive.Kind -ne 'Disk') { continue }
+        $disk = Get-Disk -Number $drive.Number -ErrorAction SilentlyContinue
+        if ($disk -and @('USB', 'SD', 'MMC') -contains [string]$disk.BusType) { $letter }
+    }
+}
+
+function Test-VolumeFile {
+    param([string]$Letter, [string]$Path)
+    [IO.File]::Exists("${Letter}:$Path")
+}
+
+function Resolve-DriveLetter {
+    # Tells what is behind a drive letter: Disk (with its number), Optical, Network, or Unknown.
+    param([Parameter(Mandatory = $true)] [string]$Letter)
+    $result = New-Object psobject -Property @{ Letter = $Letter; Kind = 'Unknown'; Number = -1 }
+    $logical = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='${Letter}:'" -ErrorAction SilentlyContinue
+    if (-not $logical) { return $result }
+    if ($logical.DriveType -eq 5) { $result.Kind = 'Optical'; return $result }
+    if ($logical.DriveType -eq 4) { $result.Kind = 'Network'; return $result }
+    try { $result.Number = [int](Get-Partition -DriveLetter $Letter -ErrorAction Stop).DiskNumber }
+    catch {
+        $partition = Get-CimAssociatedInstance -InputObject $logical -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $partition) {
+            try { $match = Get-Partition -ErrorAction SilentlyContinue | Where-Object { [string]$_.DriveLetter -eq $Letter } | Select-Object -First 1 } catch { $match = $null }
+            if ($match) { $result.Number = [int]$match.DiskNumber }
+        } else { $result.Number = [int]$partition.DiskIndex }
+    }
+    if ($result.Number -ge 0) { $result.Kind = 'Disk' }
+    $result
+}
+
+function Get-InstallMedia {
+    # Media disks and letters: the script's drive, the one WinPE reports, and the boot drive.
+    # If it cannot be identified, this does not abort: Identified stays $false and Get-MediaDiskReason applies more filters.
+    param([string]$ScriptDirectory)
+    $letters = @()
+    $bootLetters = @(Find-BootMediaLetter)
+    $source = [string](Get-BootSourceLetter)
+    # The registry value is not always reliable: if the boot drive was found elsewhere and this one has no boot.wim, it is ignored.
+    if ($source -match '^([A-Za-z]):' -and $bootLetters.Count -gt 0 -and -not (Test-VolumeFile -Letter $Matches[1] -Path '\sources\boot.wim')) { $source = '' }
+    foreach ($candidate in @($ScriptDirectory, $env:WINPE_MEDIA, $source) + @($bootLetters | ForEach-Object { "${_}:" })) {
+        if ($candidate -match '^([A-Za-z]):') { $letters += $Matches[1].ToUpperInvariant() }
+    }
+    $letters = @($letters | Select-Object -Unique)
+    $scriptLetter = if ($ScriptDirectory -match '^([A-Za-z]):') { $Matches[1].ToUpperInvariant() } else { '' }
+    $systemLetter = ([string]$env:SystemDrive).TrimEnd(':').ToUpperInvariant()
+
+    $disks = @(); $media = @(); $resolved = @(); $unknownSize = @()
+    foreach ($letter in $letters) {
+        $drive = Resolve-DriveLetter -Letter $letter
+        if ($drive.Kind -eq 'Unknown') {
+            if ($letter -eq $systemLetter) { continue }   # X: is the WinPE RAM disk
+            $volume = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='${letter}:'" -ErrorAction SilentlyContinue
+            if ($volume) { $media += $letter; $unknownSize += [long]$volume.Size }   # Readable, even though its disk is unknown
+            continue
+        }
+        if ($drive.Kind -eq 'Disk') { $disks += $drive.Number }
+        $media += $letter
+        $resolved += $letter
+    }
+    # If the script's drive is present but its disk is unknown, the media is still unidentified.
+    # If the script runs from X: or the network, knowing where WinPE booted from is enough.
+    $scriptUnknown = $scriptLetter -and $scriptLetter -ne $systemLetter -and $media -contains $scriptLetter -and $resolved -notcontains $scriptLetter
+    $identified = -not $scriptUnknown -and ($resolved.Count -gt 0 -or (Test-NetworkBoot))
+    if ($systemLetter -and $letters -notcontains $systemLetter) {
+        $system = Resolve-DriveLetter -Letter $systemLetter
+        if ($system.Kind -eq 'Disk') { $disks += $system.Number }   # System running from a real disk
+    }
+    New-Object psobject -Property @{
+        DiskNumber = @($disks | Select-Object -Unique); Letter = $media; Identified = $identified; UnknownSize = $unknownSize
+        ScriptPath = $(if ($scriptLetter) { $ScriptDirectory.Substring(2).TrimEnd('\') + '\Win-Install.ps1' } else { '\scripts\Win-Install.ps1' })
+    }
+}
+
+function Get-UnattendCandidate {
+    # Paths where the answer file is looked for.
+    param([string]$Path, [string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
+    $wanted = $Path -replace '/', '\'
+    if ($wanted -match '^[A-Za-z]:\\') { return $wanted }
+    if ($wanted -notmatch '^\\') { return (Join-Path $ScriptDirectory $wanted) }
+    $MediaLetter | ForEach-Object { "${_}:$wanted" }
+}
+
+function Get-DefaultUnattend {
+    # Without UnattendPath, the unattend.xml next to the script is used. Empty if there is none.
+    param([string]$ScriptDirectory)
+    if (Test-Path -LiteralPath (Join-Path $ScriptDirectory 'unattend.xml') -PathType Leaf) { 'unattend.xml' } else { '' }
+}
+
+function Get-RelocationDisk {
+    # Number of the disk the script must be moved off before continuing. -1 = not needed or not allowed.
+    param([string]$ScriptDirectory)
+    if ($ScriptDirectory -notmatch '^([A-Za-z]):') { return -1 }
+    $letter = $Matches[1].ToUpperInvariant()
+    if ($letter -eq ([string]$env:SystemDrive).TrimEnd(':')) { return -1 }
+    $drive = Resolve-DriveLetter -Letter $letter
+    if ($drive.Kind -ne 'Disk') { return -1 }
+    $disk = Get-Disk -Number $drive.Number -ErrorAction SilentlyContinue
+    if (-not $disk -or $AllowedBusType -notcontains [string]$disk.BusType -or @('USB', 'SD', 'MMC') -contains [string]$disk.BusType) { return -1 }
+    # With no other boot source identified, a disk with boot.wim (or the one WinPE reports) is treated as media.
+    if (@(Find-BootMediaLetter).Count -eq 0 -and -not (Test-NetworkBoot)) {
+        if (Find-DiskFile -Number $drive.Number -Path '\sources\boot.wim') { return -1 }
+        if ([string](Get-BootSourceLetter) -match '^([A-Za-z]):') {
+            $boot = Resolve-DriveLetter -Letter $Matches[1]
+            if ($boot.Kind -eq 'Disk' -and $boot.Number -eq $drive.Number) { return -1 }
+        }
+    }
+    $drive.Number
+}
+
+function Copy-ScriptToMemory {
+    # Copies the script, configuration, public keys, signatures, Wi-Fi profiles, and answer file. Returns the script path and the parameters that change.
+    param([string]$ScriptFile, [string]$ConfigFile, [string]$AnswerPath, [string]$Destination)
+    [void][IO.Directory]::CreateDirectory($Destination)
+    $result = @{ Script = (Join-Path $Destination (Split-Path -Path $ScriptFile -Leaf)); Parameter = @{} }
+    [IO.File]::Copy($ScriptFile, $result.Script, $true)
+    if ($ConfigFile -and (Test-Path -LiteralPath $ConfigFile)) {
+        $result.Parameter['ConfigPath'] = Join-Path $Destination 'Win-Install.json'
+        [IO.File]::Copy($ConfigFile, $result.Parameter['ConfigPath'], $true)
+    }
+    $scriptDirectory = Split-Path -Path $ScriptFile -Parent
+    $letters = @((Get-InstallMedia -ScriptDirectory $scriptDirectory).Letter)
+    foreach ($filter in $PublicKeyFilter, '*.sig.json') {
+        foreach ($file in @(Get-ChildItem -LiteralPath $scriptDirectory -Filter $filter -File)) { [IO.File]::Copy($file.FullName, (Join-Path $Destination $file.Name), $true) }
+    }
+    $profiles = @(Get-UnattendCandidate -Path $WifiProfilePath -ScriptDirectory $scriptDirectory -MediaLetter $letters | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($profiles.Count -gt 0) {
+        $result.Parameter['WifiProfilePath'] = Join-Path $Destination 'wifi'
+        [void][IO.Directory]::CreateDirectory($result.Parameter['WifiProfilePath'])
+        foreach ($file in @($profiles | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter '*.xml' -File })) { [IO.File]::Copy($file.FullName, (Join-Path $result.Parameter['WifiProfilePath'] $file.Name), $true) }
+    }
+    if ($AnswerPath) {
+        $found = @(Get-UnattendCandidate -Path $AnswerPath -ScriptDirectory $scriptDirectory -MediaLetter $letters |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+        if (-not $found) { Stop-Install -Code 10002 -Message "Answer file not found: $AnswerPath" }
+        $result.Parameter['UnattendPath'] = Join-Path $Destination 'unattend.xml'
+        [IO.File]::Copy($found, $result.Parameter['UnattendPath'], $true)
+    }
+    $result
+}
+
+function Find-DiskFile {
+    # First path in the list that exists on any partition of the disk. Empty if there is none.
+    param([int]$Number, [string[]]$Path)
+    foreach ($partition in @(Get-Partition -DiskNumber $Number -ErrorAction SilentlyContinue)) {
+        $letter = ([string]$partition.DriveLetter).Trim([char]0, ' ')
+        if (-not $letter) { continue }
+        foreach ($item in $Path) { if (Test-VolumeFile -Letter $letter -Path $item) { return "${letter}:$item" } }
+    }
+    ''
+}
+
+function Get-MediaDiskReason {
+    # Reason why a disk must not be touched. Empty = it is not the media and nothing suggests it is.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk, [Parameter(Mandatory = $true)] [psobject]$Media)
+    if ($Media.DiskNumber -contains [int]$Disk.Number) { return 'INSTALLATION MEDIA (contains this script or the WinPE boot files)' }
+    if ($Media.Identified) { return '' }
+    if (@('USB', 'SD', 'MMC') -contains [string]$Disk.BusType) { return "POSSIBLE INSTALLATION MEDIA (removable, $($Disk.BusType))" }
+    # Media without a partition table: the volume takes up the whole disk.
+    foreach ($size in $Media.UnknownSize) {
+        if ($size -gt 0 -and [Math]::Abs($Disk.Size - $size) -lt $Disk.Size * 0.02) { return 'POSSIBLE INSTALLATION MEDIA (same size as the script drive)' }
+    }
+    $found = Find-DiskFile -Number $Disk.Number -Path $Media.ScriptPath, '\sources\boot.wim'
+    if ($found) { return "POSSIBLE INSTALLATION MEDIA (contains $found)" }
+    ''
+}
+
+function Test-SolidState {
+    # $true only if Windows confirms it is an SSD. When in doubt, $false.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk)
+    if ([string]$Disk.BusType -eq 'NVMe') { return $true }
+    $physical = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { [string]$_.DeviceId -eq [string]$Disk.Number } | Select-Object -First 1
+    if (-not $physical) { return $false }
+    $media = [string]$physical.MediaType
+    if ($media -eq 'SSD') { return $true }
+    if ($media -eq 'HDD') { return $false }
+    # No type reported (RAID, virtual machines): speed 0 = non-rotational; 4294967295 = unknown.
+    $null -ne $physical.SpindleSpeed -and [uint32]$physical.SpindleSpeed -eq 0
+}
+
+function Get-DiskFingerprint {
+    # Identifies the disk even if numbering changes when a USB drive is connected or removed.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk)
+    # Path is the PnP path: it does not depend on the partitions, unlike UniqueId on some disks.
+    '{0}|{1}|{2}|{3}' -f ([string]$Disk.Path).Trim(), ([string]$Disk.SerialNumber).Trim(), ([string]$Disk.FriendlyName).Trim(), $Disk.Size
+}
+
+function Get-DiskInventory {
+    # All disks. Empty Reason = suitable as a target.
+    param([Parameter(Mandatory = $true)] [psobject]$Media)
+    foreach ($disk in @(Get-Disk | Sort-Object -Property Number)) {
+        $mediaReason = Get-MediaDiskReason -Disk $disk -Media $Media
+        $isMedia = [bool]$mediaReason
+        $reason = ''
+        if ($isMedia) { $reason = $mediaReason }
+        elseif ($AllowedBusType -notcontains [string]$disk.BusType) { $reason = "external or bus type not allowed ($($disk.BusType))" }
+        elseif ($disk.Size -lt ($MinimumTargetGB * 1GB)) { $reason = "less than $MinimumTargetGB GB" }
+        New-Object psobject -Property @{
+            Number = [int]$disk.Number; Name = ([string]$disk.FriendlyName).Trim(); BusType = [string]$disk.BusType; Size = [long]$disk.Size
+            IsSsd = (Test-SolidState -Disk $disk); IsMedia = $isMedia; Reason = $reason; Fingerprint = (Get-DiskFingerprint -Disk $disk)
+        }
+    }
+}
+
+function Assert-DiskSafe {
+    # Last line of defense. Called right before EVERY operation that modifies a disk; rechecks everything from scratch.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk)
+    if ($WhatIfPreference) { Stop-Install -Code 10007 -Message 'Simulation: disk operation blocked.' }
+    $media = Get-InstallMedia -ScriptDirectory $PSScriptRoot
+    $current = Get-Disk -Number $Disk.Number -ErrorAction SilentlyContinue
+    if (-not $current) { Stop-Install -Code 10007 -Message "Disk $($Disk.Number) is no longer available." }
+    if ((Get-DiskFingerprint -Disk $current) -ne $Disk.Fingerprint) { Stop-Install -Code 10007 -Message "Disk $($Disk.Number) is no longer the one selected. Operation refused." }
+    $mediaReason = Get-MediaDiskReason -Disk $current -Media $media
+    if ($mediaReason) { Stop-Install -Code 10007 -Message "Disk $($Disk.Number): $mediaReason. Operation refused." }
+    if ($AllowedBusType -notcontains [string]$current.BusType) { Stop-Install -Code 10007 -Message "Disk $($Disk.Number) uses a bus type that is not allowed ($($current.BusType)). Operation refused." }
+}
+
+function Assert-TargetAvailable {
+    param([AllowEmptyCollection()] [object[]]$Inventory)
+    if (@($Inventory | Where-Object { -not $_.Reason }).Count -gt 0) { return }
+    if ($Inventory.Count -eq 0) { Stop-Install -Code 10005 -Message 'No disk was detected. The storage driver may be missing (Intel RST/VMD).' }
+    if (@($Inventory | Where-Object { -not $_.IsMedia }).Count -eq 0) {
+        $why = @($Inventory | ForEach-Object { 'disk {0}: {1}' -f $_.Number, $_.Reason }) -join '; '
+        Stop-Install -Code 10005 -Message "There is no other disk to install to. $why. If the internal disk is missing, it may need the storage driver (Intel RST/VMD)."
+    }
+    $detail = @($Inventory | ForEach-Object { 'disk {0} {1}: {2}' -f $_.Number, $_.Name, $_.Reason }) -join '; '
+    Stop-Install -Code 10005 -Message "No disk is suitable as a target. $detail"
+}
+
+function Select-TargetDisk {
+    # Selection without prompts.
+    param([AllowEmptyCollection()] [object[]]$Inventory, [hashtable]$WindowsByDisk = @{})
+    Assert-TargetAvailable -Inventory $Inventory
+    $eligible = @($Inventory | Where-Object { -not $_.Reason })
+    if ($DiskNumber -ge 0) {
+        $chosen = @($Inventory | Where-Object { $_.Number -eq $DiskNumber })
+        if ($chosen.Count -eq 0) { Stop-Install -Code 10005 -Message "Disk $DiskNumber specified in -DiskNumber does not exist." }
+        if ($chosen[0].Reason) { Stop-Install -Code 10005 -Message "Disk $DiskNumber cannot be used: $($chosen[0].Reason)." }
+        return $chosen[0]
+    }
+    if ($DiskMode -eq 'WindowsOld') {
+        $withWindows = @($eligible | Where-Object { $WindowsByDisk.ContainsKey($_.Number) -and @($WindowsByDisk[$_.Number]).Count -gt 0 })
+        if ($withWindows.Count -gt 0) { $eligible = $withWindows }
+    }
+    if ($eligible.Count -eq 1) { return $eligible[0] }
+    if ($MultipleDiskPolicy -eq 'PreferSsd') {
+        return $eligible | Sort-Object -Property @{ Expression = { $_.BusType -eq 'NVMe' }; Descending = $true },
+            @{ Expression = { $_.IsSsd }; Descending = $true }, Size, Number | Select-Object -First 1
+    }
+    $list = @($eligible | ForEach-Object { 'disk {0} {1}' -f $_.Number, $_.Name }) -join '; '
+    Stop-Install -Code 10006 -Message "There are several possible disks ($list). Specify DiskNumber or MultipleDiskPolicy."
+}
+
+function Get-FreeDriveLetter {
+    param([int]$Count = 1)
+    $used = @(Get-CimInstance -ClassName Win32_LogicalDisk | ForEach-Object { $_.DeviceID.Substring(0, 1) })
+    $used += @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name })
+    $free = @('W', 'S', 'R', 'V', 'T', 'U', 'Q', 'P', 'O', 'N', 'M', 'L', 'K', 'J', 'I', 'H', 'G' | Where-Object { $used -notcontains $_ })
+    if ($free.Count -lt $Count) { Stop-Install -Code 10011 -Message 'No free drive letters left.' }
+    $free | Select-Object -First $Count
+}
+
+function Get-ReserveMB {
+    # Unpartitioned space. Zero if not requested or if it is not an SSD.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk, [bool]$Enabled)
+    if (-not $Enabled -or -not $Disk.IsSsd) { return 0 }
+    [int][Math]::Ceiling($Disk.Size / 1MB * $OverprovisionPercent / 100)
+}
+
+function Get-WindowsPartitionMB {
+    param([psobject]$Disk, [int]$ReserveMB)
+    # 64 MB of slack for alignment and the GPT tables.
+    [int]([Math]::Floor($Disk.Size / 1MB) - $EfiPartitionMB - $MsrPartitionMB - $RecoveryPartitionMB - $ReserveMB - 64)
+}
+
+function Get-DiskPartLayout {
+    # Layout recommended by Microsoft: EFI, MSR, Windows, Recovery and, at the end, the reserve.
+    param([int]$WindowsMB, [string]$SystemLetter, [string]$WindowsLetter, [string]$RecoveryLetter)
+    'attributes disk clear readonly noerr'
+    'online disk noerr'
+    'clean'
+    'convert gpt'
+    "create partition efi size=$EfiPartitionMB"
+    'format quick fs=fat32 label="System"'
+    "assign letter=$SystemLetter"
+    "create partition msr size=$MsrPartitionMB"
+    "create partition primary size=$WindowsMB"
+    'format quick fs=ntfs label="Windows"'
+    "assign letter=$WindowsLetter"
+    if ($RecoveryPartitionMB -gt 0) {
+        "create partition primary size=$RecoveryPartitionMB"
+        'format quick fs=ntfs label="Recovery"'
+        "assign letter=$RecoveryLetter"
+        'set id="de94bba4-06d1-4d40-a16a-bfd50179d6ac"'
+        'gpt attributes=0x8000000000000001'
+    }
+}
+
+function Invoke-DiskPart {
+    # Always on the verified disk: the "select disk" command itself is generated here.
+    param([Parameter(Mandatory = $true)] [psobject]$Disk, [Parameter(Mandatory = $true)] [string[]]$Command, [switch]$AllowFailure)
+    $file = Join-Path $env:TEMP ('dp-{0}.txt' -f [Guid]::NewGuid().ToString('N'))
+    try {
+        $lines = @("select disk $($Disk.Number)") + $Command + 'exit'
+        [IO.File]::WriteAllLines($file, [string[]]$lines, [Text.Encoding]::ASCII)
+        foreach ($line in $lines) { Write-InstallLog -Level DEBUG -Message "    diskpart: $line" }
+        Assert-DiskSafe -Disk $Disk
+        $result = Invoke-Tool -FilePath (Join-Path $env:SystemRoot 'System32\diskpart.exe') -ArgumentList '/s', $file
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    Update-HostStorageCache -ErrorAction SilentlyContinue   # Get-Partition does not always see diskpart changes right away
+    if ($result.ExitCode -eq 0) { return }
+    if ($AllowFailure) { Write-InstallLog -Level WARN -Message "diskpart exited with code $($result.ExitCode). Continuing."; return }
+    Stop-Install -Code 10011 -Message "diskpart exited with code $($result.ExitCode): $(@($result.Output | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')"
+}
+
+function Assert-TargetVolume {
+    # Checks that a newly prepared drive letter responds and belongs to the target disk.
+    param([psobject]$Disk, [string]$Letter)
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        if ($attempt) { Start-Sleep -Seconds 1 }
+        [void](Get-PSDrive -PSProvider FileSystem)   # Forces PowerShell to detect new drives
+        if (-not (Test-Path -LiteralPath "${Letter}:\")) { continue }
+        $drive = Resolve-DriveLetter -Letter $Letter
+        if ($drive.Kind -eq 'Disk' -and $drive.Number -eq $Disk.Number) { return }
+    }
+    Stop-Install -Code 10011 -Message "Drive ${Letter}: does not respond or does not belong to disk $($Disk.Number)."
+}
+
+function Get-PartitionInfo {
+    # Partitions of a disk with what is needed to show and select them.
+    param([int]$Number)
+    foreach ($partition in @(Get-Partition -DiskNumber $Number -ErrorAction SilentlyContinue | Sort-Object -Property Offset)) {
+        $letter = ([string]$partition.DriveLetter).Trim([char]0, ' ')
+        $label = ''; $fileSystem = ''; $free = [long]0; $hasWindows = $false; $locked = $false
+        if ($letter) {
+            $logical = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='${letter}:'" -ErrorAction SilentlyContinue
+            if ($logical) { $label = [string]$logical.VolumeName; $fileSystem = [string]$logical.FileSystem; $free = [long]$logical.FreeSpace }
+            $locked = Test-BitLockerLocked -Letter $letter
+            if (-not $locked) {
+                $hasWindows = [IO.File]::Exists("${letter}:\Windows\System32\ntoskrnl.exe") -and [IO.File]::Exists("${letter}:\Windows\System32\config\SYSTEM")
+            }
+        }
+        $gptType = ([string]$partition.GptType).ToLowerInvariant()
+        $kind = switch ($gptType) {
+            $script:EspType { 'EFI system' }
+            '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' { 'MSR reserved' }
+            '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}' { 'Recovery' }
+            default { 'Data' }
+        }
+        New-Object psobject -Property @{
+            Number = [int]$partition.PartitionNumber; Letter = $letter; Size = [long]$partition.Size; Offset = [long]$partition.Offset; Kind = $kind; GptType = $gptType
+            Label = $label; FileSystem = $fileSystem; Free = $free; HasWindows = $hasWindows; Locked = $locked
+        }
+    }
+}
+
+function Get-VerifiedPartition {
+    # Reads the partition again and confirms it is the one that was shown.
+    param([psobject]$Disk, [psobject]$Info)
+    Assert-DiskSafe -Disk $Disk
+    $partition = Get-Partition -DiskNumber $Disk.Number -PartitionNumber $Info.Number -ErrorAction SilentlyContinue
+    if (-not $partition -or [long]$partition.Offset -ne $Info.Offset -or [long]$partition.Size -ne $Info.Size) {
+        Stop-Install -Code 10007 -Message "Partition $($Info.Number) on disk $($Disk.Number) changed. Operation refused."
+    }
+    $partition
+}
+
+function Format-TargetPartition {
+    param([psobject]$Disk, [psobject]$Info, [string]$Label)
+    $partition = Get-VerifiedPartition -Disk $Disk -Info $Info
+    try { Format-Volume -Partition $partition -FileSystem NTFS -NewFileSystemLabel $Label -Force -Confirm:$false | Out-Null }
+    catch { Stop-Install -Code 10011 -Message "Could not format partition $($Info.Number): $($_.Exception.Message)" }
+}
+
+function Get-PartitionLetter {
+    # Drive letter of a partition; assigns one if it has none.
+    param([psobject]$Disk, [psobject]$Info)
+    if ($Info.Letter) { return $Info.Letter }
+    [void](Get-VerifiedPartition -Disk $Disk -Info $Info)
+    $letter = Get-FreeDriveLetter
+    try { Add-PartitionAccessPath -DiskNumber $Disk.Number -PartitionNumber $Info.Number -AccessPath "${letter}:" }
+    catch { Stop-Install -Code 10011 -Message "Could not assign a drive letter to partition $($Info.Number): $($_.Exception.Message)" }
+    Assert-TargetVolume -Disk $Disk -Letter $letter
+    $letter
+}
+
+function Get-BitLockerVolumeInfo {
+    param([string]$Letter)
+    Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='${Letter}:'" -ErrorAction SilentlyContinue
+}
+
+function Test-BitLockerLocked {
+    param([string]$Letter)
+    $volume = Get-BitLockerVolumeInfo -Letter $Letter
+    if (-not $volume) { return $false }
+    [int](Invoke-CimMethod -InputObject $volume -MethodName GetLockStatus).LockStatus -eq 1
+}
+
+function Unlock-TargetVolume {
+    # Prompts for the recovery key. Used only from the menu.
+    param([string]$Letter)
+    $key = ([string](Read-Host "  ${Letter}: is locked by BitLocker. 48-digit recovery key (Enter = cancel)")).Trim()
+    if (-not $key) { return $false }
+    $result = Invoke-CimMethod -InputObject (Get-BitLockerVolumeInfo -Letter $Letter) -MethodName UnlockWithNumericalPassword -Arguments @{ NumericalPassword = $key }
+    if ($result.ReturnValue -eq 0) { return $true }
+    Write-Host ('  Could not unlock (0x{0:X8}).' -f $result.ReturnValue) -ForegroundColor Yellow
+    $false
+}
+
+function Suspend-TargetBitLocker {
+    # Without this, the new Windows would ask for the recovery key on first boot.
+    param([string]$Letter)
+    $volume = Get-BitLockerVolumeInfo -Letter $Letter
+    if (-not $volume) { return $false }
+    if ([int](Invoke-CimMethod -InputObject $volume -MethodName GetProtectionStatus).ProtectionStatus -ne 1) { return $false }
+    $result = Invoke-CimMethod -InputObject $volume -MethodName DisableKeyProtectors -Arguments @{ DisableCount = [uint32]0 }
+    if ($result.ReturnValue -ne 0) { Stop-Install -Code 10017 -Message ('Could not suspend BitLocker on {0}: (0x{1:X8}).' -f $Letter, $result.ReturnValue) }
+    Write-InstallLog -Level WARN -Message "BitLocker is now suspended on ${Letter}:. Resume it from the new Windows."
+    $true
+}
+#endregion
+
+#region Network (this block is identical in Win-Install.ps1 and New-CustomWinPE.ps1)
+function Get-WifiInterfaceId {
+    # GUIDs of the Wi-Fi adapters. They tell Wi-Fi from Ethernet without depending on the display language.
+    foreach ($line in @(netsh.exe wlan show interfaces)) {
+        if ([string]$line -match '\b([0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\b') { $Matches[1] }
+    }
+}
+
+function Test-NetworkReady([string]$Kind = 'Any') {
+    # IPv4 address of a connected adapter: Any, Ethernet, or Wifi. A gateway is not required: the server can be on the same network.
+    $wifi = @(if ($Kind -ne 'Any') { Get-WifiInterfaceId })
+    foreach ($adapter in @(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = TRUE' -ErrorAction SilentlyContinue)) {
+        $isWifi = $wifi -contains ([string]$adapter.SettingID).Trim('{', '}')
+        if (($Kind -eq 'Wifi' -and $wifi.Count -gt 0 -and -not $isWifi) -or ($Kind -eq 'Ethernet' -and $isWifi)) { continue }
+        foreach ($ip in @($adapter.IPAddress)) {
+            if ($ip -match '^\d+\.' -and $ip -notmatch '^(169\.254\.|0\.0\.0\.0)') { return $ip }
+        }
+    }
+    return $null
+}
+
+function Wait-NetworkReady([string]$Kind, [int]$TimeoutSec) {
+    $limit = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+        $ip = Test-NetworkReady -Kind $Kind
+        if ($ip) { return $ip }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $limit)
+    return $null
+}
+
+function Get-WifiNetwork {
+    # "SSID <n> :" is not translated, so parsing does not depend on the display language.
+    $result = @(); $current = $null
+    foreach ($line in @(netsh.exe wlan show networks mode=bssid)) {
+        if ($line -match '^SSID\s+\d+\s*:\s?(.*)$') {
+            $current = New-Object psobject -Property @{ Ssid = $Matches[1].Trim(); Signal = 0; Wpa3 = $false }
+            $result += $current
+        } elseif ($current) {
+            if ($line -match ':\s*(\d{1,3})%') { $current.Signal = [Math]::Max($current.Signal, [int]$Matches[1]) }
+            if ($line -match 'WPA3') { $current.Wpa3 = $true }
+        }
+    }
+    $result | Where-Object { $_.Ssid } | Sort-Object -Property Signal -Descending
+}
+
+function Connect-WifiNetwork([string]$Ssid, [string]$Key, [string]$Authentication, [bool]$Hidden, [int]$TimeoutSec) {
+    $name = [Security.SecurityElement]::Escape($Ssid)
+    $encryption = 'AES'; $shared = ''
+    if ($Authentication -eq 'open') { $encryption = 'none' }
+    else {
+        $shared = '<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{0}</keyMaterial></sharedKey>' -f [Security.SecurityElement]::Escape($Key)
+    }
+    $xml = '<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">' +
+        "<name>$name</name><SSIDConfig><SSID><name>$name</name></SSID><nonBroadcast>$($Hidden.ToString().ToLower())</nonBroadcast></SSIDConfig>" +
+        '<connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption>' +
+        "<authentication>$Authentication</authentication><encryption>$encryption</encryption><useOneX>false</useOneX></authEncryption>$shared</security></MSM></WLANProfile>"
+    $file = Join-Path $env:TEMP ('{0}.xml' -f [Guid]::NewGuid())
+    try {
+        [IO.File]::WriteAllText($file, $xml, (New-Object Text.UTF8Encoding($false)))
+        netsh.exe wlan add profile filename="$file" user=all | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $null }
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    netsh.exe wlan connect name="$Ssid" ssid="$Ssid" | Out-Null
+    $ip = Wait-NetworkReady -Kind 'Wifi' -TimeoutSec $TimeoutSec
+    if (-not $ip) { netsh.exe wlan delete profile name="$Ssid" | Out-Null }
+    return $ip
+}
+
+function Connect-WifiFromProfile([string[]]$ProfileFolder, [int]$TimeoutSec) {
+    foreach ($folder in $ProfileFolder) {
+        foreach ($file in @(Get-ChildItem -Path "$folder\*.xml" -ErrorAction SilentlyContinue)) {
+            try { $name = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).WLANProfile.name } catch { continue }
+            Write-NetworkMessage "Wi-Fi: trying profile '$name'"
+            netsh.exe wlan add profile filename="$($file.FullName)" user=all | Out-Null
+            netsh.exe wlan connect name="$name" | Out-Null
+            $ip = Wait-NetworkReady -Kind 'Wifi' -TimeoutSec $TimeoutSec
+            if ($ip) { return $ip }
+        }
+    }
+    return $null
+}
+
+function Connect-WifiInteractive([int]$TimeoutSec) {
+    while ($true) {
+        $networks = @(Get-WifiNetwork)
+        Write-Host "`n  WI-FI NETWORKS" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $networks.Count; $i++) {
+            Write-Host ('  {0,2}. {1,3}%  {2}' -f ($i + 1), $networks[$i].Signal, $networks[$i].Ssid)
+        }
+        $answer = ([string](Read-Host '  Network number, R = rescan, H = hidden network, Enter = continue without network')).Trim()
+        if (-not $answer) { return $null }
+        if ($answer -eq 'R') { Start-Sleep -Seconds 3; continue }
+        $hidden = $false; $wpa3 = $true
+        if ($answer -eq 'H') {
+            $ssid = Read-Host '  Network name (SSID)'; $hidden = $true
+            if (-not $ssid) { continue }
+        } else {
+            $index = 0
+            if (-not [int]::TryParse($answer, [ref]$index) -or $index -lt 1 -or $index -gt $networks.Count) { continue }
+            $ssid = $networks[$index - 1].Ssid; $wpa3 = $networks[$index - 1].Wpa3
+        }
+        $secure = Read-Host '  Password (Enter if the network is open)' -AsSecureString
+        $key = (New-Object Net.NetworkCredential('', $secure)).Password
+
+        if (-not $key) { $modes = @('open') } elseif ($wpa3) { $modes = @('WPA3SAE', 'WPA2PSK') } else { $modes = @('WPA2PSK') }
+        foreach ($mode in $modes) {
+            Write-NetworkMessage "Wi-Fi: connecting to '$ssid' ($mode)"
+            $ip = Connect-WifiNetwork -Ssid $ssid -Key $key -Authentication $mode -Hidden $hidden -TimeoutSec $TimeoutSec
+            if ($ip) { return $ip }
+        }
+        Write-NetworkMessage 'Could not connect. Check the password or choose another network.' 'WARN'
+    }
+}
+
+function Connect-Wifi([string]$Mode, [string[]]$ProfileFolder, [int]$TimeoutSec) {
+    # Prompt: profiles, then a menu. ProfileOnly: profiles only. Off: nothing.
+    if ($Mode -eq 'Off' -or -not (Test-Path -LiteralPath "$env:SystemRoot\System32\wlansvc.dll")) { return $null }
+    Write-NetworkMessage 'Starting Wi-Fi...'
+    Start-Service -Name WlanSvc -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 5
+    netsh.exe wlan show interfaces | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-NetworkMessage 'The Wi-Fi service is not responding, or there is no Wi-Fi adapter.' 'WARN'; return $null }
+    $ip = Connect-WifiFromProfile -ProfileFolder $ProfileFolder -TimeoutSec $TimeoutSec
+    if (-not $ip -and $Mode -eq 'Prompt') { $ip = Connect-WifiInteractive -TimeoutSec $TimeoutSec }
+    return $ip
+}
+
+function Initialize-Network([string[]]$Order, [int]$EthernetTimeoutSec, [int]$WifiTimeoutSec, [string]$WifiMode, [string[]]$ProfileFolder) {
+    # Tries each connection type in order. Returns the IP address, or nothing.
+    foreach ($kind in @($Order | Select-Object -Unique)) {
+        if ($kind -eq 'Ethernet') {
+            Write-NetworkMessage 'Waiting for the wired network...'
+            $ip = Wait-NetworkReady -Kind 'Ethernet' -TimeoutSec $EthernetTimeoutSec
+        } else { $ip = Connect-Wifi -Mode $WifiMode -ProfileFolder $ProfileFolder -TimeoutSec $WifiTimeoutSec }
+        if ($ip) { Write-NetworkMessage "Network available ($kind). IP: $ip" 'OK'; return $ip }
+    }
+    Write-NetworkMessage 'No network connection.' 'WARN'
+    Get-CimInstance -ClassName Win32_PnPEntity -Filter 'ConfigManagerErrorCode <> 0' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DeviceID -match '^(PCI|USB)\\' } |
+        ForEach-Object { Write-NetworkMessage "Device without a driver: $($_.Name) [$($_.DeviceID)]" 'WARN' }
+    return $null
+}
+#endregion
+
+function Write-NetworkMessage([string]$Message, [string]$Level = 'INFO') { Write-InstallLog -Message $Message -Level $Level }
+
+function Connect-InstallNetwork {
+    # Sets up the network before the first network source. If it fails, the sources are still tried: each one has its own time limit.
+    param([psobject]$Media)
+    # Unattended installations must never stop at a menu.
+    $mode = if ($WifiMode -eq 'Prompt' -and $DiskMode -ne 'Menu') { 'ProfileOnly' } else { $WifiMode }
+    $folders = @(Get-UnattendCandidate -Path $WifiProfilePath -ScriptDirectory $PSScriptRoot -MediaLetter $Media.Letter)
+    try { [void](Initialize-Network -Order $NetworkOrder -EthernetTimeoutSec $EthernetTimeoutSec -WifiTimeoutSec $WifiTimeoutSec -WifiMode $mode -ProfileFolder $folders) }
+    catch { Write-InstallLog -Level WARN -Message "Network setup failed: $($_.Exception.Message)" }
+}
+
+#region Signature check (this block is identical in Win-Install.ps1 and Manage-ImageSigning.ps1)
+function Get-SigningAlgorithm {
+    # RS = RSA PKCS#1 v1.5, PS = RSA-PSS, ES = ECDSA (P-256, P-384, P-521). The number is the SHA-2 size.
+    param([string]$Name)
+    if ($Name -cnotmatch '^(RS|PS|ES)(256|384|512)$') { throw "Algorithm not supported: $Name" }
+    $family = $Matches[1]; $size = [int]$Matches[2]
+    New-Object psobject -Property @{
+        Family  = $(if ($family -eq 'ES') { 'ECDSA' } else { 'RSA' })
+        Hash    = New-Object Security.Cryptography.HashAlgorithmName("SHA$size")
+        Padding = $(if ($family -eq 'PS') { [Security.Cryptography.RSASignaturePadding]::Pss } else { [Security.Cryptography.RSASignaturePadding]::Pkcs1 })
+        Curve   = $(switch ($size) { 256 { 'P-256' } 384 { 'P-384' } 512 { 'P-521' } })
+    }
+}
+
+function Get-RsaProvider {
+    # In PowerShell 5.1 the default RSA class supports neither PSS nor every SHA-2 size: RSACng does.
+    if ($PSVersionTable.PSVersion.Major -lt 6) { New-Object Security.Cryptography.RSACng } else { [Security.Cryptography.RSA]::Create() }
+}
+
+function Get-EcCurve {
+    param([string]$Name)
+    switch ($Name) {
+        'P-256' { [Security.Cryptography.ECCurve+NamedCurves]::nistP256 }
+        'P-384' { [Security.Cryptography.ECCurve+NamedCurves]::nistP384 }
+        'P-521' { [Security.Cryptography.ECCurve+NamedCurves]::nistP521 }
+        default { throw "Curve not supported: $Name" }
+    }
+}
+
+function Get-SigningKeyId {
+    # Computed from the key itself, so a wrong label in a file cannot be trusted by mistake.
+    param([string]$Algorithm, [byte[]]$First, [byte[]]$Second)
+    $text = '{0}|{1}|{2}' -f $Algorithm, [Convert]::ToBase64String($First), [Convert]::ToBase64String($Second)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').Substring(0, 32).ToLowerInvariant() } finally { $sha.Dispose() }
+}
+
+function ConvertFrom-PublicKeyText {
+    # Loads a public key file (*.pub.json). The algorithm comes from the key, never from the signature file.
+    param([string]$Text)
+    $json = $Text | ConvertFrom-Json
+    if ([string]$json.type -cne 'win-install-public-key' -or [int]$json.version -ne 1) { throw 'it is not a public key file' }
+    $algorithm = [string]$json.algorithm
+    $info = Get-SigningAlgorithm -Name $algorithm
+    if ($info.Family -eq 'RSA') {
+        $first = [Convert]::FromBase64String([string]$json.n); $second = [Convert]::FromBase64String([string]$json.e)
+        if ($first.Length -lt 256) { throw 'RSA keys must have at least 2048 bits' }
+        $parameters = New-Object Security.Cryptography.RSAParameters
+        $parameters.Modulus = $first; $parameters.Exponent = $second
+        $provider = Get-RsaProvider
+    } else {
+        $first = [Convert]::FromBase64String([string]$json.x); $second = [Convert]::FromBase64String([string]$json.y)
+        $point = New-Object Security.Cryptography.ECPoint
+        $point.X = $first; $point.Y = $second
+        $parameters = New-Object Security.Cryptography.ECParameters
+        $parameters.Curve = Get-EcCurve -Name $info.Curve
+        $parameters.Q = $point
+        $provider = [Security.Cryptography.ECDsa]::Create()
+    }
+    $provider.ImportParameters($parameters)
+    New-Object psobject -Property @{ KeyId = (Get-SigningKeyId -Algorithm $algorithm -First $first -Second $second); Algorithm = $algorithm; Provider = $provider }
+}
+
+function Test-SignedByte {
+    param([psobject]$Key, [byte[]]$Data, [byte[]]$Signature)
+    $info = Get-SigningAlgorithm -Name $Key.Algorithm
+    if ($info.Family -eq 'RSA') { $Key.Provider.VerifyData($Data, $Signature, $info.Hash, $info.Padding) }
+    else { $Key.Provider.VerifyData($Data, $Signature, $info.Hash) }
+}
+
+function Read-ImageSignature {
+    # Returns the signed data (File, Size, HashAlgorithm, Hash, KeyId) only if one of the trusted keys signed it. Otherwise, it throws.
+    param([string]$Text, [AllowEmptyCollection()] [object[]]$Key)
+    try {
+        $json = $Text | ConvertFrom-Json
+        if ([string]$json.type -cne 'win-install-image-signature' -or [int]$json.version -ne 1) { throw 'unexpected type' }
+        $payload = [Convert]::FromBase64String([string]$json.payload)
+        $signatures = @($json.signatures | ForEach-Object { New-Object psobject -Property @{ KeyId = [string]$_.keyId; Value = [Convert]::FromBase64String([string]$_.signature) } })
+    } catch { throw 'the signature file is not valid' }
+    $signer = $null
+    foreach ($signature in $signatures) {
+        foreach ($candidate in @($Key | Where-Object { $_.KeyId -ceq $signature.KeyId })) {
+            if (-not (Test-SignedByte -Key $candidate -Data $payload -Signature $signature.Value)) { throw "the signature made with key $($candidate.KeyId) is not valid" }
+            if (-not $signer) { $signer = $candidate }
+        }
+    }
+    if (-not $signer) {
+        $ids = @($signatures | ForEach-Object { $_.KeyId -replace '[^0-9a-f]', '' }) -join ', '
+        throw "it was not signed with any trusted key (signed with: $ids)"
+    }
+    # From here on the contents are trusted.
+    $data = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
+    if ([string]$data.type -cne 'win-install-image') { throw 'the signed data is not about an image' }
+    $length = switch -CaseSensitive ([string]$data.hashAlgorithm) { 'SHA256' { 64 } 'SHA384' { 96 } 'SHA512' { 128 } default { throw 'the signed hash algorithm is not allowed' } }
+    if ([string]$data.hash -notmatch "^[0-9a-fA-F]{$length}$") { throw 'the signed hash is not valid' }
+    New-Object psobject -Property @{
+        File = [string]$data.file; Size = [long]$data.size; HashAlgorithm = [string]$data.hashAlgorithm; Hash = [string]$data.hash
+        KeyId = $signer.KeyId; Algorithm = $signer.Algorithm; Payload = $payload; Signatures = $signatures
+    }
+}
+#endregion
+
+#region Image
+function Test-WimHeader {
+    # WIM and ESD files start with "MSWIM". Detects error pages downloaded with status 200.
+    param([string]$Path)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $buffer = New-Object byte[] 5
+        if ($stream.Read($buffer, 0, 5) -ne 5) { return $false }
+        [Text.Encoding]::ASCII.GetString($buffer) -ceq 'MSWIM'
+    } finally { $stream.Dispose() }
+}
+
+function Assert-ImageHash {
+    # Succeeds if it matches any of the expected hashes. Trust: result of Resolve-ImageTrust; without it, ImageHash is used.
+    param([string]$Path, [psobject]$Trust)
+    $expected = @(if ($Trust) { $Trust.Hash } else { $ImageHash | Where-Object { $_ } })
+    $configured = if ($Trust) { $Trust.Algorithm } else { $ImageHashAlgorithm }
+    if ($expected.Count -eq 0) { Write-InstallLog -Level WARN -Message 'No ImageHash or signature: image integrity is not verified.'; return }
+    $computed = @{}
+    foreach ($hash in $expected) {
+        $algorithm = $configured
+        if ($algorithm -eq 'Auto') { $algorithm = switch ($hash.Length) { 32 { 'MD5' } 40 { 'SHA1' } 64 { 'SHA256' } 96 { 'SHA384' } 128 { 'SHA512' } } }
+        if (-not $computed.ContainsKey($algorithm)) {
+            Write-InstallLog -Message "Calculating the image $algorithm hash. This may take several minutes..."
+            $computed[$algorithm] = (Get-FileHash -LiteralPath $Path -Algorithm $algorithm).Hash
+        }
+        if ($computed[$algorithm] -eq $hash) { Write-InstallLog -Level OK -Message "$algorithm hash verified."; return }
+    }
+    $detail = @($computed.Keys | ForEach-Object { '{0} {1}' -f $_, $computed[$_] }) -join '; '
+    Stop-Install -Code 10009 -Message "The image hash does not match. Actual: $detail"
+}
+
+function Select-ImageIndex {
+    # Selects the edition by index, by name, the only one available, or by asking.
+    param([object[]]$Image)
+    if ($ImageIndex -gt 0) {
+        $found = @($Image | Where-Object { [int]$_.ImageIndex -eq $ImageIndex })
+        if ($found.Count -eq 0) { Stop-Install -Code 10010 -Message "The image does not have index $ImageIndex (it has $($Image.Count))." }
+        return $ImageIndex
+    }
+    if ($ImageName) {
+        $found = @($Image | Where-Object { $_.ImageName -like $ImageName })
+        if ($found.Count -ne 1) { Stop-Install -Code 10010 -Message "'$ImageName' matches $($found.Count) editions; it must match exactly one." }
+        return [int]$found[0].ImageIndex
+    }
+    if ($Image.Count -eq 1) { return [int]$Image[0].ImageIndex }
+    if ($script:ChosenName) {
+        $found = @($Image | Where-Object { $_.ImageName -eq $script:ChosenName })
+        if ($found.Count -eq 1) { return [int]$found[0].ImageIndex }
+    }
+    if ($DiskMode -ne 'Menu') { Stop-Install -Code 10010 -Message "The image has $($Image.Count) editions. Specify ImageIndex or ImageName." }
+    Write-Host "`n  EDITION TO INSTALL" -ForegroundColor Cyan
+    foreach ($item in $Image) { Write-Host ('  {0,3}. {1}' -f $item.ImageIndex, $item.ImageName) }
+    $chosen = [int](Read-Choice -Prompt '  Number' -Valid @($Image | ForEach-Object { [string]$_.ImageIndex }))
+    $script:ChosenName = [string]($Image | Where-Object { [int]$_.ImageIndex -eq $chosen }).ImageName
+    $chosen
+}
+
+function Get-ImageDetail {
+    # Selected index and expanded size. Rejects images that are not x64 Windows.
+    param([string]$Path)
+    if (-not (Test-WimHeader -Path $Path)) { Stop-Install -Code 10010 -Message "Not a valid WIM or ESD: $Path" }
+    try { $images = @(Get-WindowsImage -ImagePath $Path) }
+    catch { Stop-Install -Code 10010 -Message "Could not read image ${Path}: $($_.Exception.Message)" }
+    $index = Select-ImageIndex -Image $images
+    $detail = Get-WindowsImage -ImagePath $Path -Index $index
+    if ([string]$detail.InstallationType -eq 'WindowsPE') { Stop-Install -Code 10010 -Message "Index $index is a WinPE image, not a Windows edition." }
+    if ([string]$detail.Architecture -notmatch '^(9|x64|amd64)$') { Stop-Install -Code 10010 -Message "Index $index is not 64-bit (x64)." }
+    New-Object psobject -Property @{ Index = $index; Name = [string]$detail.ImageName; Version = [string]$detail.Version; ExpandedSize = [long]$detail.ImageSize }
+}
+
+function Get-SafeUrl {
+    # URL for the log, without credentials or query parameters (they may carry tokens).
+    param([string]$Url)
+    ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
+}
+
+function Invoke-Curl {
+    # Options go in a temporary file in RAM so the password does not appear on the command line or in the log.
+    param([Parameter(Mandatory = $true)] [string]$Url, [string[]]$Option = @(), [switch]$ShowProgress, [string]$SampleFile = '', [string]$HeaderFile = '', [long]$SampleByte = 5)
+    $quote = { param($text) '"{0}"' -f ($text -replace '\\', '\\' -replace '"', '\"') }
+    $lines = @("url = $(& $quote $Url)", 'insecure', 'location', 'fail', 'show-error', "connect-timeout = $(if ($SampleFile) { $ImageCheckTimeoutSec } else { $ConnectTimeoutSec })") + $Option
+    if ($script:Credential) {
+        $lines += 'anyauth'
+        $lines += "user = $(& $quote ('{0}:{1}' -f $script:Credential.UserName, $script:Credential.GetNetworkCredential().Password))"
+    }
+    $file = Join-Path $env:TEMP ('c-{0}.cfg' -f [Guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllLines($file, [string[]]$lines, (New-Object Text.UTF8Encoding($false)))
+        if ($SampleFile) { return Wait-CurlSample -ConfigFile $file -SampleFile $SampleFile -HeaderFile $HeaderFile -SampleByte $SampleByte }
+        if ($ShowProgress) { return New-Object psobject -Property @{ ExitCode = (Invoke-ConsoleTool -FilePath $script:CurlExe -ArgumentList '-q', '-K', $file); Output = @() } }
+        Invoke-Tool -FilePath $script:CurlExe -ArgumentList '-q', '-K', $file
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Wait-CurlSample {
+    # Stops curl as soon as the HTTP and WIM headers arrive, even if the server keeps sending the file.
+    param([string]$ConfigFile, [string]$SampleFile, [string]$HeaderFile, [long]$SampleByte = 5)
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $script:CurlExe
+    $start.Arguments = '-q -K "{0}"' -f $ConfigFile
+    $start.UseShellExecute = $false
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $errorText = $process.StandardError.ReadToEndAsync()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $enough = $false
+    try {
+        while (-not $process.WaitForExit(100)) {
+            if ([IO.File]::Exists($SampleFile) -and (New-Object IO.FileInfo($SampleFile)).Length -ge $SampleByte -and [IO.File]::Exists($HeaderFile)) { $enough = $true; break }
+            if ($watch.Elapsed.TotalSeconds -ge $ImageCheckTimeoutSec) { break }
+        }
+    } finally {
+        if (-not $process.HasExited) { try { $process.Kill() } catch { Write-InstallLog -Level DEBUG -Message 'curl had already exited.' } }
+        $process.WaitForExit()
+    }
+    $code = if ($enough) { 0 } else { $process.ExitCode }
+    $output = @($errorText.Result -split "`r?`n" | Where-Object { $_ })
+    if (-not $enough -and $watch.Elapsed.TotalSeconds -ge $ImageCheckTimeoutSec) { $code = 28; $output += "curl: no response within $ImageCheckTimeoutSec s" }
+    New-Object psobject -Property @{ ExitCode = $code; Output = $output }
+}
+
+function Test-SmbServer {
+    # Port 445 with a time limit: Test-Path against a powered-off computer can block for much longer.
+    param([string]$Path)
+    if ($Path -notmatch '^\\\\([^\\]+)\\') { return $false }
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($Matches[1], 445)
+        $task.Wait($ImageCheckTimeoutSec * 1000) -and $client.Connected
+    } catch { $false } finally { $client.Close() }
+}
+
+function Test-UrlImage {
+    # Requests only the first bytes: checks access, credentials, and that it is a WIM. Returns the size (0 = unknown).
+    param([string]$Url)
+    $sample = Join-Path $env:TEMP ('s-{0}.bin' -f [Guid]::NewGuid().ToString('N'))
+    $header = "$sample.txt"
+    try {
+        # limit-rate keeps the sample small if the server ignores the range and sends the whole file.
+        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -Option @(
+            'silent', 'show-error', 'no-buffer', 'range = 0-255', 'limit-rate = 1M', "max-time = $ImageCheckTimeoutSec",
+            "output = `"$($sample -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
+        # 28 = timed out: normal if the range was ignored, as long as the WIM header arrived.
+        if (@(0, 28) -notcontains $result.ExitCode -or -not (Test-Path -LiteralPath $sample)) {
+            Stop-Install -Code 10008 -Message "curl exited with code $($result.ExitCode): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')"
+        }
+        if (-not (Test-WimHeader -Path $sample)) { Stop-Install -Code 10010 -Message 'The URL does not return a WIM or ESD.' }
+        $text = if (Test-Path -LiteralPath $header) { Get-Content -LiteralPath $header -Raw } else { '' }
+        $total = [regex]::Matches($text, '(?im)^content-range:\s*bytes\s+\d+-\d+/(\d+)')
+        if ($total.Count -eq 0) { $total = [regex]::Matches($text, '(?im)^content-length:\s*(\d+)') }
+        if ($total.Count -gt 0) { [long]$total[$total.Count - 1].Groups[1].Value } else { [long]0 }
+    } finally { Remove-Item -LiteralPath $sample, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Save-UrlImage {
+    # Each retry resumes the download from where it stopped.
+    param([string]$Url, [string]$Destination)
+    for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
+        Write-InstallLog -Message "Downloading $(Get-SafeUrl -Url $Url) (attempt $attempt of $DownloadRetry)"
+        $option = @("output = `"$($Destination -replace '\\', '/')`"", 'speed-limit = 1024', 'speed-time = 120')
+        if (Test-Path -LiteralPath $Destination) { $option += 'continue-at = -' }
+        $code = (Invoke-Curl -Url $Url -Option $option -ShowProgress).ExitCode
+        if ($code -eq 0) { return }
+        Write-InstallLog -Level WARN -Message "curl exited with code $code."
+        if (@(33, 36) -contains $code) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }   # The server does not support resuming
+        if ($attempt -lt $DownloadRetry) { Start-Sleep -Seconds 5 }
+    }
+    Stop-Install -Code 10013 -Message "Could not download the image from $(Get-SafeUrl -Url $Url)."
+}
+
+function Test-UrlFolder {
+    # Folder: the path ends in /, or its last segment has no extension and there are no query parameters.
+    param([string]$Url)
+    $uri = [Uri]$Url
+    $uri.AbsolutePath.EndsWith('/') -or (-not $uri.Query -and $uri.Segments[-1] -notmatch '\.')
+}
+
+function Get-UrlFolderImage {
+    # .wim and .esd links in the folder's HTML directory listing (IIS, Apache, nginx, and similar).
+    param([string]$Url)
+    $folder = New-Object UriBuilder($Url)
+    if (-not $folder.Path.EndsWith('/')) { $folder.Path += '/' }
+    $page = Join-Path $env:TEMP ('l-{0}.htm' -f [Guid]::NewGuid().ToString('N'))
+    $header = "$page.txt"
+    try {
+        $result = Invoke-Curl -Url $folder.Uri.AbsoluteUri -SampleFile $page -HeaderFile $header -SampleByte ([long]::MaxValue) -Option @(
+            'silent', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 5000000',
+            "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
+        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $page)) {
+            Stop-Install -Code 10008 -Message "could not list the folder (curl $($result.ExitCode)). The server must allow directory listing"
+        }
+        # Links are relative to the final address, in case of redirects.
+        $base = $folder.Uri
+        if (Test-Path -LiteralPath $header) {
+            foreach ($line in @(Get-Content -LiteralPath $header)) {
+                $next = $null
+                if ($line -match '^location:\s*(\S+)' -and [Uri]::TryCreate($base, $Matches[1], [ref]$next)) { $base = $next }
+            }
+        }
+        # Credentials must never be sent to a server other than the configured one.
+        $allowedHost = if ($script:Credential) { $folder.Uri.Host } else { $base.Host }
+        $seen = @{}
+        foreach ($match in [regex]::Matches([IO.File]::ReadAllText($page), '(?i)\bhref\s*=\s*(?:"([^"]*)"|''([^'']*)''|([^\s>"'']+))')) {
+            $link = $null
+            $target = [Net.WebUtility]::HtmlDecode($match.Groups[1].Value + $match.Groups[2].Value + $match.Groups[3].Value)
+            if (-not [Uri]::TryCreate($base, $target, [ref]$link)) { continue }
+            if (@('http', 'https') -notcontains $link.Scheme -or $link.Host -ne $allowedHost) { continue }
+            $name = [Uri]::UnescapeDataString($link.Segments[-1]) -replace '[\x00-\x1F\x7F]', ''
+            if ($name -notmatch '\.(wim|esd)$' -or $seen.ContainsKey($link.AbsoluteUri)) { continue }
+            $seen[$link.AbsoluteUri] = $true
+            New-Object psobject -Property @{ Name = $name; Location = $link.AbsoluteUri; Size = [long]0 }
+        }
+    } finally { Remove-Item -LiteralPath $page, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Get-DirectoryImage {
+    # .wim and .esd files in a local or network folder (subfolders are not searched).
+    param([string]$Path)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Path -File -ErrorAction Stop | Where-Object { $_.Extension -match '^\.(wim|esd)$' })) {
+        New-Object psobject -Property @{ Name = $file.Name; Location = $file.FullName; Size = [long]$file.Length }
+    }
+}
+
+function Select-ImageFile {
+    # Selects a file from a folder. Preferred: name already selected in a higher-priority source; only that one is a valid fallback.
+    param([AllowEmptyCollection()] [object[]]$File, [string]$Origin, [string]$Preferred = '')
+    # boot.wim and winre.wim are WinPE images, not Windows editions.
+    $found = @($File | Where-Object { $_ -and $_.Name -like $ImageFilter -and @('boot.wim', 'winre.wim') -notcontains $_.Name } | Sort-Object -Property Name, Location)
+    if ($found.Count -eq 0) { Stop-Install -Code 10008 -Message "there are no .wim or .esd files matching '$ImageFilter' in $Origin" }
+    if ($Preferred) {
+        $same = @($found | Where-Object { $_.Name -eq $Preferred })
+        if ($same.Count -eq 0) { Stop-Install -Code 10008 -Message "$Preferred is not in $Origin" }
+        return $same[0]
+    }
+    if ($found.Count -eq 1) { return $found[0] }
+    if ($DiskMode -ne 'Menu') {
+        Stop-Install -Code 10010 -Message "there are $($found.Count) images in $Origin ($(@($found | ForEach-Object { $_.Name }) -join ', ')). Specify the file or ImageFilter"
+    }
+    Write-Host "`n  IMAGES IN $Origin" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        $size = if ($found[$i].Size) { '  ({0:N1} GB)' -f ($found[$i].Size / 1GB) } else { '' }
+        $label = if (@($found | Where-Object { $_.Name -eq $found[$i].Name }).Count -gt 1) { $found[$i].Location } else { $found[$i].Name }
+        Write-Host ('  {0,3}. {1}{2}' -f ($i + 1), $label, $size)
+    }
+    Write-Host '    0. Do not use this source'
+    $answer = [int](Read-Choice -Prompt '  Number' -Valid @(0..$found.Count | ForEach-Object { [string]$_ }))
+    if ($answer -eq 0) { Stop-Install -Code 10008 -Message 'skipped by the user' }
+    $found[$answer - 1]
+}
+
+function Resolve-UrlImage {
+    # Image behind a URL: Name, Location, and Size. ImageCheckTimeoutSec covers all the requests together.
+    param([string]$Url, [string]$Preferred = '')
+    $limit = $ImageCheckTimeoutSec
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $isFolder = Test-UrlFolder -Url $Url
+    if (-not $isFolder -or -not ([Uri]$Url).AbsolutePath.EndsWith('/')) {
+        # A path without an extension can also be a direct download link, so it is tried as a file first.
+        try { return New-Object psobject -Property @{ Name = [Uri]::UnescapeDataString(([Uri]$Url).Segments[-1]); Location = $Url; Size = (Test-UrlImage -Url $Url) } }
+        catch { if (-not $isFolder -or $watch.Elapsed.TotalSeconds -ge $limit - 1) { throw } }
+        $script:ExitCode = 0
+        $ImageCheckTimeoutSec = [Math]::Max(1, [int][Math]::Floor($limit - $watch.Elapsed.TotalSeconds))
+    }
+    $list = @(Get-UrlFolderImage -Url $Url)
+    $watch.Stop()   # Time spent in the menu does not count
+    $selected = Select-ImageFile -File $list -Origin (Get-SafeUrl -Url $Url) -Preferred $Preferred
+    $ImageCheckTimeoutSec = [Math]::Max(1, [int][Math]::Floor($limit - $watch.Elapsed.TotalSeconds))
+    $selected.Size = Test-UrlImage -Url $selected.Location
+    $selected
+}
+
+function Connect-ImageShare {
+    # Authenticates to the SMB share. Without credentials, direct access is attempted. Images and signatures can be on different shares.
+    param([string]$Path)
+    if (-not $script:Credential) { return }
+    if ($Path -notmatch '^\\\\[^\\]+\\[^\\]+') { Stop-Install -Code 10002 -Message "Invalid SMB path: $Path" }
+    $root = $Matches[0]
+    $drives = @(Get-PSDrive -Name 'WinInstallSmb*' -ErrorAction SilentlyContinue)
+    if (@($drives | Where-Object { [string]$_.Root -eq $root }).Count -gt 0) { return }
+    New-PSDrive -Name "WinInstallSmb$($drives.Count)" -PSProvider FileSystem -Root $root -Credential $script:Credential -Scope Script -WhatIf:$false -Confirm:$false | Out-Null
+}
+
+function Save-SmbImage {
+    param([string]$Path, [string]$Destination)
+    Write-InstallLog -Message "Copying $Path"
+    $robocopy = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+    $source = $Path.Substring(0, $Path.LastIndexOf('\'))
+    $name = $Path.Substring($Path.LastIndexOf('\') + 1)
+    if (Test-Path -LiteralPath $robocopy) {
+        $code = Invoke-ConsoleTool -FilePath $robocopy -ArgumentList $source, $Destination, $name, '/J', "/R:$DownloadRetry", '/W:5', '/NJH', '/NJS', '/NDL'
+        if ($code -ge 8) { Stop-Install -Code 10013 -Message "robocopy exited with code $code." }
+    } else { Copy-Item -LiteralPath $Path -Destination $Destination }
+    $file = "$Destination\$name"
+    if (-not (Test-Path -LiteralPath $file)) { Stop-Install -Code 10013 -Message "$Path was not copied." }
+    $file
+}
+
+function Import-TrustedKey {
+    # Public keys next to the script. A damaged key file is an error: ignoring it could turn off the signature check unnoticed.
+    param([string]$ScriptDirectory)
+    foreach ($file in @(Get-ChildItem -LiteralPath $ScriptDirectory -Filter $PublicKeyFilter -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+        try { $key = ConvertFrom-PublicKeyText -Text ([IO.File]::ReadAllText($file.FullName)) }
+        catch { Stop-Install -Code 10002 -Message "Could not load public key $($file.Name): $($_.Exception.Message)" }
+        Write-InstallLog -Message "Public key: $($file.Name) ($($key.Algorithm), $($key.KeyId))"
+        $key
+    }
+}
+
+function Get-UrlText {
+    # Downloads a small text file.
+    param([string]$Url)
+    $page = Join-Path $env:TEMP ('t-{0}.txt' -f [Guid]::NewGuid().ToString('N'))
+    $header = "$page.hdr"
+    try {
+        $result = Invoke-Curl -Url $Url -SampleFile $page -HeaderFile $header -SampleByte ([long]::MaxValue) -Option @(
+            'silent', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 1000000',
+            "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
+        if ($result.ExitCode -eq 22) { return '' }   # 404 and similar
+        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $page)) { throw "curl exited with code $($result.ExitCode)" }
+        [IO.File]::ReadAllText($page)
+    } finally { Remove-Item -LiteralPath $page, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Get-SignatureLocation {
+    # Where the signature file of an image is: ImageSignaturePath (file or folder) or, if it is empty, next to the image.
+    param([string]$Name, [string]$ImageLocation)
+    $target = if ($ImageSignaturePath) { $ImageSignaturePath } else { $ImageLocation }
+    if ($target -match '^https?://') {
+        $address = New-Object UriBuilder($target)
+        if (-not $ImageSignaturePath) { $address.Path += '.sig.json' }
+        elseif ($address.Path -notmatch '\.json$') { $address.Path = $address.Path.TrimEnd('/') + '/' + [Uri]::EscapeDataString($Name) + '.sig.json' }
+        return $address.Uri.AbsoluteUri
+    }
+    $target = $target -replace '/', '\'
+    if (-not $ImageSignaturePath) { return "$target.sig.json" }
+    if ($target -notmatch '\.json$') { $target = $target.TrimEnd('\') + "\$Name.sig.json" }
+    $target
+}
+
+function Get-SignatureText {
+    # Contents of the signature file. Empty if there is none.
+    param([string]$Name, [string]$ImageLocation)
+    $location = Get-SignatureLocation -Name $Name -ImageLocation $ImageLocation
+    if ($location -match '^https?://') { return (Get-UrlText -Url $location) }
+    if ($location -match '^\\\\') {
+        if (-not (Test-SmbServer -Path $location)) { throw "the signature server does not respond within $ImageCheckTimeoutSec s" }
+        Connect-ImageShare -Path $location
+        $candidates = @($location)
+    } else {
+        $letters = @((Get-InstallMedia -ScriptDirectory $PSScriptRoot).Letter)
+        $candidates = @(Get-UnattendCandidate -Path $location -ScriptDirectory $PSScriptRoot -MediaLetter $letters)
+    }
+    $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+    if ($file) { [IO.File]::ReadAllText($file) } else { '' }
+}
+
+function Resolve-ImageTrust {
+    # Decides which hash an image must have. Runs before the disk is touched: a bad signature never costs a format.
+    # A valid signature replaces ImageHash, because it carries the hash of that exact image.
+    param([string]$Name, [string]$ImageLocation, [long]$Size = 0)
+    $byHash = New-Object psobject -Property @{ Hash = @($ImageHash | Where-Object { $_ }); Algorithm = $ImageHashAlgorithm; Signed = $false }
+    if ($SignatureMode -eq 'Off' -or ($SignatureMode -eq 'Auto' -and $script:TrustedKey.Count -eq 0)) { return $byHash }
+
+    $text = ''; $problem = 'there is no signature file'
+    try { $text = [string](Get-SignatureText -Name $Name -ImageLocation $ImageLocation) } catch { $problem = $_.Exception.Message; $script:ExitCode = 0 }
+    if (-not $text) {
+        if ($SignatureMode -eq 'Required' -or $byHash.Hash.Count -eq 0) { Stop-Install -Code 10020 -Message "$Name cannot be trusted: $problem" }
+        Write-InstallLog -Level WARN -Message "${Name}: $problem. ImageHash is used instead."
+        return $byHash
+    }
+    try { $signed = Read-ImageSignature -Text $text -Key $script:TrustedKey } catch { Stop-Install -Code 10020 -Message "signature of $Name rejected: $($_.Exception.Message)" }
+    # The name is checked so that another signed image (for example, an older one) cannot take its place.
+    if ($Name -match '\.(wim|esd)$' -and $signed.File -ne $Name) { Stop-Install -Code 10020 -Message "the signature found for $Name belongs to $($signed.File)" }
+    if ($Size -gt 0 -and $signed.Size -ne $Size) { Stop-Install -Code 10020 -Message "$Name does not have the signed size: it is a different file" }
+    Write-InstallLog -Level OK -Message "Signature of $Name verified ($($signed.Algorithm), key $($signed.KeyId))."
+    New-Object psobject -Property @{ Hash = @($signed.Hash); Algorithm = $signed.HashAlgorithm; Signed = $true }
+}
+
+function Resolve-MediaImage {
+    # Image on the installation media: Name, Location, and Size. Nothing if it is not there.
+    param([psobject]$Media, [string]$Preferred = '')
+    $relative = ($ImagePath -replace '/', '\').TrimStart('\')
+    $candidates = @($Media.Letter | ForEach-Object { "${_}:\$relative" })
+    $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+    if ($file) { return New-Object psobject -Property @{ Name = $file.Substring($file.LastIndexOf('\') + 1); Location = $file; Size = [long](Get-Item -LiteralPath $file).Length } }
+    $folders = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($folders.Count -gt 0) { return Select-ImageFile -File @($folders | ForEach-Object { Get-DirectoryImage -Path $_ }) -Origin ($folders -join ', ') -Preferred $Preferred }
+    Write-InstallLog -Message "\$relative does not exist on the installation media."
+}
+
+function Resolve-SmbImage {
+    # Image on a network share: Name, Location, and Size.
+    param([string]$Path, [string]$Preferred = '')
+    if (-not (Test-SmbServer -Path $Path)) { Stop-Install -Code 10008 -Message "the server does not respond within $ImageCheckTimeoutSec s" }
+    Connect-ImageShare -Path $Path
+    if (Test-Path -LiteralPath $Path -PathType Container) { return Select-ImageFile -File @(Get-DirectoryImage -Path $Path) -Origin $Path -Preferred $Preferred }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Stop-Install -Code 10008 -Message 'it does not exist or access is denied' }
+    New-Object psobject -Property @{ Name = $Path.Substring($Path.LastIndexOf('\') + 1); Location = $Path; Size = [long](Get-Item -LiteralPath $Path).Length }
+}
+
+function Get-ActiveSource {
+    # Sources to use, in the configured order: listed in ImageSourceOrder and with a path.
+    foreach ($type in @($ImageSourceOrder | Select-Object -Unique)) {
+        if (($type -eq 'Media' -and $ImagePath) -or ($type -eq 'Url' -and $ImageUrl) -or ($type -eq 'Smb' -and $ImageSmbPath)) { $type }
+    }
+}
+
+function Resolve-ImageSource {
+    # Usable sources, by priority. They are checked BEFORE touching the disk.
+    # The network is set up only when a network source is reached: with a local image it is not needed.
+    param([psobject]$Media)
+    $sources = @()
+    $failure = 0
+    $chosenName = ''
+    $networkTried = $false
+    foreach ($type in @(Get-ActiveSource)) {
+        if ($type -ne 'Media' -and -not $networkTried) {
+            $networkTried = $true
+            Connect-InstallNetwork -Media $Media
+        }
+        try {
+            $selected = switch ($type) {
+                'Media' { Resolve-MediaImage -Media $Media -Preferred $chosenName }
+                'Url' {
+                    Write-InstallLog -Message "Checking $(Get-SafeUrl -Url $ImageUrl)"
+                    Resolve-UrlImage -Url $ImageUrl -Preferred $chosenName
+                }
+                'Smb' {
+                    Write-InstallLog -Message "Checking $ImageSmbPath"
+                    Resolve-SmbImage -Path ($ImageSmbPath -replace '/', '\') -Preferred $chosenName
+                }
+            }
+            if (-not $selected) { continue }
+            $chosenName = $selected.Name
+            Write-InstallLog -Message "Image found ($type): $(Get-SafeUrl -Url $selected.Location)"
+            $trust = Resolve-ImageTrust -Name $selected.Name -ImageLocation $selected.Location -Size $selected.Size
+            # The editions of a URL image are known only after downloading it.
+            $detail = if ($type -eq 'Url') { $null } else { Get-ImageDetail -Path $selected.Location }
+            $source = New-Object psobject -Property @{ Type = $type; Location = $selected.Location; Size = [long]$selected.Size; Detail = $detail; Trust = $trust; Verified = $false }
+            if ($type -eq 'Media' -and $sources.Count -eq 0) {
+                # A verified local image needs no fallback.
+                Assert-ImageHash -Path $source.Location -Trust $trust
+                $source.Verified = $true
+                $script:ExitCode = 0
+                return $source
+            }
+            $sources += $source
+        } catch {
+            $failure = $script:ExitCode
+            Write-InstallLog -Level WARN -Message "$type source skipped: $($_.Exception.Message)"
+        }
+    }
+    if ($sources.Count -eq 0) {
+        $code = if (@(10009, 10010, 10020) -contains $failure) { $failure } else { 10008 }
+        Stop-Install -Code $code -Message 'There is no usable image. No disk was modified.'
+    }
+    $script:ExitCode = 0
+    $sources
+}
+
+function Get-SourceImage {
+    # Gets the first image that can be read and verified. Remote images are downloaded to the Windows partition; media images are used in place.
+    param([object[]]$Source, [string]$Directory)
+    $failure = 10013
+    foreach ($item in $Source) {
+        $download = $null
+        try {
+            if ($item.Type -eq 'Media') { $file = $item.Location }
+            elseif ($item.Type -eq 'Url') {
+                $extension = if ((Get-SafeUrl -Url $item.Location) -match '\.esd$') { 'esd' } else { 'wim' }
+                $file = $download = "$Directory\url.$extension"
+                Save-UrlImage -Url $item.Location -Destination $download
+            } else { $file = $download = Save-SmbImage -Path $item.Location -Destination $Directory }
+            if (-not $item.Verified) { Assert-ImageHash -Path $file -Trust $item.Trust }
+            if ($item.Type -ne 'Media') { $item.Detail = Get-ImageDetail -Path $file }
+            $script:ExitCode = 0
+            return New-Object psobject -Property @{ Path = $file; Detail = $item.Detail }
+        } catch {
+            if ($script:ExitCode -ne 0) { $failure = $script:ExitCode }
+            Write-InstallLog -Level WARN -Message "$($item.Type) source skipped: $($_.Exception.Message)"
+            if ($download) { Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue }   # Never the file on the media
+        }
+    }
+    Stop-Install -Code $failure -Message 'Could not get a valid image from any source.'
+}
+
+function Get-RequiredSpace {
+    # Space needed on the Windows partition: downloaded file + expanded image + margin.
+    param([object[]]$Source)
+    $needed = [long]0
+    foreach ($item in $Source) {
+        $expanded = if ($item.Detail) { [long]$item.Detail.ExpandedSize } else { [long][Math]::Max(20GB, 2 * $item.Size) }
+        $file = if ($item.Type -eq 'Media') { [long]0 } else { [long]$item.Size }
+        $needed = [Math]::Max($needed, $expanded + $file)
+    }
+    $needed + $FreeSpaceMarginGB * 1GB
+}
+#endregion
+
+#region Windows.old
+function Move-WindowsToOld {
+    # Moves the installation to Windows.old. These are renames on the same volume: immediate and reversible.
+    param([Parameter(Mandatory = $true)] [string]$Root)
+    $old = Join-Path $Root 'Windows.old'
+    if (Test-Path -LiteralPath $old) {
+        $number = 0
+        do { $previous = Join-Path $Root ('Windows.old.{0:000}' -f $number); $number++ } while (Test-Path -LiteralPath $previous)
+        [IO.Directory]::Move($old, $previous)
+        Write-InstallLog -Message "The previous Windows.old folder is now $(Split-Path -Path $previous -Leaf)."
+    }
+    [void][IO.Directory]::CreateDirectory($old)
+    $script:OldState = @{ Root = $Root; Old = $old; Moved = (New-Object Collections.ArrayList) }
+    try {
+        foreach ($name in $WindowsFolder) {
+            $source = Join-Path $Root $name
+            if (-not [IO.Directory]::Exists($source)) { continue }
+            [IO.Directory]::Move($source, (Join-Path $old $name))   # For a junction, moves the junction and not its target
+            [void]$script:OldState.Moved.Add($name)
+        }
+    } catch { Stop-Install -Code 10012 -Message "Could not move '$name' to Windows.old: $($_.Exception.Message)" }
+    foreach ($name in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
+        try { [IO.File]::Delete((Join-Path $Root $name)) } catch { Write-InstallLog -Level DEBUG -Message "Could not delete ${name}: $($_.Exception.Message)" }
+    }
+    Write-InstallLog -Level OK -Message "Previous installation moved to Windows.old ($($script:OldState.Moved.Count) folders)."
+}
+
+function Restore-WindowsFromOld {
+    # Undoes the move if the installation fails. Partially applied files are set aside.
+    $state = $script:OldState
+    if (-not $state) { return }
+    Write-InstallLog -Level WARN -Message 'Restoring the previous installation from Windows.old...'
+    $failed = Join-Path $state.Root ('Windows.failed-{0:yyyyMMdd-HHmmss}' -f (Get-Date))
+    $errors = 0
+    foreach ($name in @($state.Moved)) {
+        try {
+            $target = Join-Path $state.Root $name
+            if ([IO.Directory]::Exists($target)) {
+                [void][IO.Directory]::CreateDirectory($failed)
+                [IO.Directory]::Move($target, (Join-Path $failed $name))
+            }
+            [IO.Directory]::Move((Join-Path $state.Old $name), $target)
+        } catch { $errors++; Write-InstallLog -Level ERROR -Message "Could not restore '$name': $($_.Exception.Message)" }
+    }
+    if ($errors -eq 0) {
+        try { [IO.Directory]::Delete($state.Old) } catch { Write-InstallLog -Level DEBUG -Message 'Windows.old was not left empty.' }
+        Write-InstallLog -Level OK -Message 'Previous installation restored.'
+        if ([IO.Directory]::Exists($failed)) { Write-InstallLog -Level WARN -Message "Partially applied files are in $failed and can be deleted." }
+    }
+    $script:OldState = $null
+}
+#endregion
+
+#region Menu
+function Show-DiskList {
+    param([object[]]$Inventory)
+    Write-Host "`n  DISKS" -ForegroundColor Cyan
+    foreach ($disk in $Inventory) {
+        $type = if ($disk.IsSsd) { 'SSD' } else { 'HDD or unknown' }
+        $line = '  {0,3}. {1}  |  {2:N0} GB  |  {3}  |  {4}' -f $disk.Number, $disk.Name, ($disk.Size / 1GB), $disk.BusType, $type
+        if ($disk.Reason) { Write-Host "$line  |  NOT AVAILABLE: $($disk.Reason)" -ForegroundColor DarkGray } else { Write-Host $line }
+    }
+}
+
+function Show-PartitionList {
+    param([psobject]$Disk)
+    $partitions = @(Get-PartitionInfo -Number $Disk.Number)
+    Write-Host ("`n  DISK {0}: {1} ({2:N0} GB)" -f $Disk.Number, $Disk.Name, ($Disk.Size / 1GB)) -ForegroundColor Cyan
+    if ($partitions.Count -eq 0) { Write-Host '  (no partitions)' }
+    foreach ($item in $partitions) {
+        $note = if ($item.Locked) { 'LOCKED BY BITLOCKER' } elseif ($item.HasWindows) { 'contains Windows' } else { '' }
+        Write-Host ('  {0,3}. {1,8:N1} GB  {2,-14} {3,-3} {4,-6} {5} {6}' -f $item.Number, ($item.Size / 1GB), $item.Kind, $item.Letter, $item.FileSystem, $item.Label, $note)
+    }
+    $raw = Get-Disk -Number $Disk.Number
+    Write-Host ('       {0,8:N1} GB  unpartitioned' -f (($raw.Size - $raw.AllocatedSize) / 1GB)) -ForegroundColor DarkGray
+}
+
+function Read-PartitionChoice {
+    # Offers only partitions that match the filter.
+    param([psobject]$Disk, [string]$Prompt, [scriptblock]$Filter)
+    $valid = @(Get-PartitionInfo -Number $Disk.Number | Where-Object -FilterScript $Filter)
+    if ($valid.Count -eq 0) { Write-Host '  There are no suitable partitions for that action.' -ForegroundColor Yellow; return $null }
+    $answer = Read-Choice -Prompt "  $Prompt (0 = back)" -Valid (@('0') + @($valid | ForEach-Object { [string]$_.Number }))
+    if ($answer -eq '0') { return $null }
+    $valid | Where-Object { $_.Number -eq [int]$answer }
+}
+
+function New-MenuPartition {
+    # Creates a partition in the largest free space. The first time, also adds EFI and MSR.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([psobject]$Disk, [int]$ReserveMB)
+    $raw = Get-Disk -Number $Disk.Number
+    $partitions = @(Get-PartitionInfo -Number $Disk.Number)
+    if ([string]$raw.PartitionStyle -eq 'MBR' -and $partitions.Count -gt 0) {
+        Write-Host '  The disk uses MBR and cannot boot in UEFI mode. Delete all its partitions or use the option to erase the disk.' -ForegroundColor Yellow
+        return
+    }
+    $isGpt = [string]$raw.PartitionStyle -eq 'GPT'
+    $needEsp = @($partitions | Where-Object { $_.GptType -eq $script:EspType }).Count -eq 0
+    $overheadMB = if ($needEsp) { $EfiPartitionMB + $MsrPartitionMB } else { 0 }
+    $largestMB = if ($isGpt) { [Math]::Floor($raw.LargestFreeExtent / 1MB) } else { [Math]::Floor($raw.Size / 1MB) }
+    $totalFreeMB = if ($isGpt) { [Math]::Floor(($raw.Size - $raw.AllocatedSize) / 1MB) } else { $largestMB }
+    $maximumGB = [int][Math]::Floor(([Math]::Min($largestMB, $totalFreeMB - $ReserveMB) - $overheadMB - 64) / 1024)
+    if ($maximumGB -lt 1) { Write-Host '  There is not enough free space.' -ForegroundColor Yellow; return }
+    if ($ReserveMB) { Write-Host ('  {0:N0} GB are set aside as SSD reserve.' -f ($ReserveMB / 1024)) }
+
+    $answer = ([string](Read-Host "  Size in GB, from 1 to $maximumGB (Enter = all, 0 = back)")).Trim()
+    $sizeGB = 0
+    if (-not $answer) { $sizeGB = $maximumGB }
+    elseif (-not [int]::TryParse($answer, [ref]$sizeGB) -or $sizeGB -lt 0 -or $sizeGB -gt $maximumGB) { Write-Host '  Invalid size.' -ForegroundColor Yellow; return }
+    if ($sizeGB -eq 0) { return }
+
+    $command = @()
+    if (-not $isGpt) { $command += 'attributes disk clear readonly noerr', 'online disk noerr', 'convert gpt' }
+    if ($needEsp) {
+        $command += "create partition efi size=$EfiPartitionMB", 'format quick fs=fat32 label="System"', "create partition msr size=$MsrPartitionMB"
+    }
+    $command += "create partition primary size=$($sizeGB * 1024)", 'format quick fs=ntfs', "assign letter=$(Get-FreeDriveLetter)"
+    Invoke-DiskPart -Disk $Disk -Command $command
+    Write-InstallLog -Level OK -Message "$sizeGB GB partition created on disk $($Disk.Number)."
+}
+
+function Read-WindowsAction {
+    # For a partition that already has Windows (or is locked). Returns Partition, WindowsOld, or nothing.
+    param([psobject]$Info)
+    Write-Host "`n  That partition contains Windows or is encrypted:"
+    Write-Host '    1. Keep the data and move Windows to Windows.old'
+    Write-Host '    2. Format it (its contents are lost)'
+    Write-Host '    0. Back'
+    switch (Read-Choice -Prompt '  Option' -Valid '0', '1', '2') {
+        '1' {
+            if ($Info.Locked) {
+                if (-not (Unlock-TargetVolume -Letter $Info.Letter)) { return }
+                if (-not (Test-Path -LiteralPath "$($Info.Letter):\Windows")) { Write-Host '  The partition does not contain Windows.' -ForegroundColor Yellow; return }
+            }
+            'WindowsOld'
+        }
+        '2' { 'Partition' }
+    }
+}
+
+function Show-ManualMenu {
+    # Returns a plan, or nothing if the user goes back.
+    param([psobject]$Disk, [int]$ReserveMB)
+    $basic = { $_.Kind -eq 'Data' }
+    while ($true) {
+        Show-PartitionList -Disk $Disk
+        Write-Host ''
+        Write-Host '    1. Create a partition in the free space'
+        Write-Host '    2. Delete a partition'
+        Write-Host '    3. Format a partition'
+        Write-Host '    4. INSTALL Windows on a partition' -ForegroundColor Green
+        Write-Host '    0. Back'
+        $option = Read-Choice -Prompt '  Option' -Valid '0', '1', '2', '3', '4'
+        if ($option -eq '0') { return }
+        if ($WhatIfPreference -and $option -ne '4') { Write-Host '  Simulation: action not available.' -ForegroundColor Yellow; continue }
+        try {
+            if ($option -eq '1') { New-MenuPartition -Disk $Disk -ReserveMB $ReserveMB }
+            elseif ($option -eq '2') {
+                $info = Read-PartitionChoice -Disk $Disk -Prompt 'Number of the partition to DELETE' -Filter { $true }
+                if ($info -and (Confirm-ByWord -Message ('Partition {0} ({1:N1} GB, {2}) and all its data will be deleted.' -f $info.Number, ($info.Size / 1GB), $info.Kind) -Word 'YES')) {
+                    Get-VerifiedPartition -Disk $Disk -Info $info | Remove-Partition -Confirm:$false
+                    Write-InstallLog -Level OK -Message "Partition $($info.Number) deleted."
+                }
+            } elseif ($option -eq '3') {
+                $info = Read-PartitionChoice -Disk $Disk -Prompt 'Number of the partition to FORMAT' -Filter $basic
+                if ($info -and (Confirm-ByWord -Message ('All data on partition {0} ({1:N1} GB) will be erased.' -f $info.Number, ($info.Size / 1GB)) -Word 'YES')) {
+                    Format-TargetPartition -Disk $Disk -Info $info -Label ''
+                    Write-InstallLog -Level OK -Message "Partition $($info.Number) formatted."
+                }
+            } else {
+                if (@(Get-PartitionInfo -Number $Disk.Number | Where-Object { $_.GptType -eq $script:EspType }).Count -eq 0) {
+                    Write-Host '  The EFI system partition is missing. It is created automatically when you use option 1 with free space.' -ForegroundColor Yellow
+                    continue
+                }
+                $info = Read-PartitionChoice -Disk $Disk -Prompt 'Number of the partition to INSTALL to' -Filter $basic
+                if (-not $info) { continue }
+                if ($info.Size -lt ($MinimumTargetGB * 1GB)) { Write-Host "  At least $MinimumTargetGB GB are required." -ForegroundColor Yellow; continue }
+                $action = if ($info.HasWindows -or $info.Locked) { Read-WindowsAction -Info $info } else { 'Partition' }
+                if (-not $action) { continue }
+                if ($action -eq 'WindowsOld') { $info = Get-PartitionInfo -Number $Disk.Number | Where-Object { $_.Number -eq $info.Number } }
+                return New-Object psobject -Property @{ Action = $action; Disk = $Disk; Partition = $info; ReserveMB = 0 }
+            }
+        } catch {
+            # A safety failure cannot be retried from the menu.
+            if ($script:ExitCode -eq 10007) { throw }
+            Write-InstallLog -Level ERROR -Message $_.Exception.Message
+            $script:ExitCode = 0
+        }
+    }
+}
+
+function Show-InstallMenu {
+    # Main menu. Returns the selected plan.
+    param([object[]]$Inventory)
+    Assert-TargetAvailable -Inventory $Inventory
+    $eligible = @($Inventory | Where-Object { -not $_.Reason })
+    $reserve = [bool]$SsdOverprovision
+    $disk = $null
+    if ($DiskNumber -ge 0) { $disk = Select-TargetDisk -Inventory $Inventory }
+    elseif ($eligible.Count -eq 1) { $disk = $eligible[0] }
+    while ($true) {
+        if (-not $disk) {
+            Show-DiskList -Inventory $Inventory
+            $answer = Read-Choice -Prompt '  Number of the disk to install to (C = cancel)' -Valid (@($eligible | ForEach-Object { [string]$_.Number }) + 'C')
+            if ($answer -eq 'C') { Stop-Install -Code 10018 -Message 'Canceled by the user.' }
+            $disk = $eligible | Where-Object { $_.Number -eq [int]$answer }
+        }
+        Show-PartitionList -Disk $disk
+        $reserveMB = Get-ReserveMB -Disk $disk -Enabled $reserve
+        Write-Host "`n  WHAT DO YOU WANT TO DO?" -ForegroundColor Cyan
+        Write-Host '    1. Erase the ENTIRE disk and install'
+        Write-Host '    2. Keep the data: move the current Windows to Windows.old and install'
+        Write-Host '    3. Partition or format manually'
+        if ($disk.IsSsd) { Write-Host ('    R. Keep {0}% free for the SSD: {1}' -f $OverprovisionPercent, $(if ($reserve) { 'YES' } else { 'NO' })) }
+        if ($eligible.Count -gt 1) { Write-Host '    D. Choose another disk' }
+        Write-Host '    C. Cancel'
+        $valid = @('1', '2', '3', 'C', $(if ($disk.IsSsd) { 'R' }), $(if ($eligible.Count -gt 1) { 'D' })) | Where-Object { $_ }
+        switch (Read-Choice -Prompt '  Option' -Valid $valid) {
+            'C' { Stop-Install -Code 10018 -Message 'Canceled by the user.' }
+            'D' { $disk = $null }
+            'R' { $reserve = -not $reserve }
+            '1' {
+                if (Confirm-ByWord -Message ('The ENTIRE disk {0} WILL BE ERASED: {1} ({2:N0} GB).' -f $disk.Number, $disk.Name, ($disk.Size / 1GB)) -Word 'ERASE') {
+                    return New-Object psobject -Property @{ Action = 'Format'; Disk = $disk; Partition = $null; ReserveMB = $reserveMB }
+                }
+            }
+            '2' {
+                $plan = $null
+                $candidates = @(Get-PartitionInfo -Number $disk.Number | Where-Object { $_.HasWindows -or $_.Locked })
+                if ($candidates.Count -eq 0) { Write-Host '  Windows was not found on this disk.' -ForegroundColor Yellow }
+                else {
+                    $info = if ($candidates.Count -eq 1) { $candidates[0] } else { Read-PartitionChoice -Disk $disk -Prompt 'Partition with the Windows installation to keep' -Filter { $_.HasWindows -or $_.Locked } }
+                    if ($info -and $info.Locked) {
+                        if (Unlock-TargetVolume -Letter $info.Letter) { $info = Get-PartitionInfo -Number $disk.Number | Where-Object { $_.Number -eq $info.Number -and $_.HasWindows } } else { $info = $null }
+                    }
+                    if ($info -and (Confirm-ByWord -Message "Windows, Users, and Program Files on $($info.Letter): will move to Windows.old. Other folders are not touched." -Word 'YES')) {
+                        $plan = New-Object psobject -Property @{ Action = 'WindowsOld'; Disk = $disk; Partition = $info; ReserveMB = 0 }
+                    }
+                }
+                if ($plan) { return $plan }
+            }
+            '3' {
+                $plan = Show-ManualMenu -Disk $disk -ReserveMB $reserveMB
+                if ($plan) {
+                    if ($plan.Action -eq 'WindowsOld' -or (Confirm-ByWord -Message ('Partition {0} ({1:N1} GB) WILL BE FORMATTED and Windows will be installed.' -f $plan.Partition.Number, ($plan.Partition.Size / 1GB)) -Word 'YES')) { return $plan }
+                }
+            }
+        }
+    }
+}
+#endregion
+
+#region Installation
+function Get-UnattendedPlan {
+    param([object[]]$Inventory)
+    Assert-TargetAvailable -Inventory $Inventory
+    $windows = @{}
+    foreach ($disk in @($Inventory | Where-Object { -not $_.Reason })) {
+        $windows[$disk.Number] = @(Get-PartitionInfo -Number $disk.Number | Where-Object { $_.HasWindows -or $_.Locked })
+    }
+    $target = Select-TargetDisk -Inventory $Inventory -WindowsByDisk $windows
+    Assert-NotJustInstalled -Partition $windows[$target.Number]
+    $format = New-Object psobject -Property @{ Action = 'Format'; Disk = $target; Partition = $null; ReserveMB = (Get-ReserveMB -Disk $target -Enabled ([bool]$SsdOverprovision)) }
+    if ($DiskMode -eq 'Format') { return $format }
+
+    $found = @($windows[$target.Number])
+    if (@($found | Where-Object { $_.Locked }).Count -gt 0) { Stop-Install -Code 10017 -Message 'A volume is locked by BitLocker. Use DiskMode Menu to enter the recovery key.' }
+    if ($found.Count -eq 1) { return New-Object psobject -Property @{ Action = 'WindowsOld'; Disk = $target; Partition = $found[0]; ReserveMB = 0 } }
+    if ($found.Count -gt 1) { Stop-Install -Code 10006 -Message "Disk $($target.Number) has $($found.Count) Windows installations. Use DiskMode Menu." }
+    # No Windows: it is formatted only if the disk is empty, because there is nothing to lose.
+    if (@(Get-Partition -DiskNumber $target.Number -ErrorAction SilentlyContinue).Count -eq 0) {
+        Write-InstallLog -Message "Disk $($target.Number) is empty: partitioning the whole disk."
+        return $format
+    }
+    Stop-Install -Code 10005 -Message "Disk $($target.Number) has data but no Windows to move. Use DiskMode Menu or Format."
+}
+
+function Assert-NotJustInstalled {
+    # Prevents the loop: install, restart, boot from USB again, and reinstall.
+    param([AllowEmptyCollection()] [AllowNull()] [object[]]$Partition)
+    if ($ReinstallGuardHours -le 0) { return }
+    foreach ($item in @($Partition | Where-Object { $_ -and $_.HasWindows })) {
+        $marker = "$($item.Letter):\Windows\Panther\Win-Install.done"
+        if (-not (Test-Path -LiteralPath $marker)) { continue }
+        $hours = [Math]::Abs(((Get-Date) - (Get-Item -LiteralPath $marker -Force).LastWriteTime).TotalHours)
+        if ($hours -lt $ReinstallGuardHours) {
+            Stop-Install -Code 10019 -Message ('Windows was installed here {0:N1} h ago. Remove the USB drive and restart. To reinstall anyway, use ReinstallGuardHours 0.' -f $hours)
+        }
+    }
+}
+
+function Assert-PlanFeasible {
+    # Space and boot checks, before modifying anything.
+    param([psobject]$Plan, [long]$RequiredBytes)
+    if ($Plan.Action -eq 'Format') { $available = [long](Get-WindowsPartitionMB -Disk $Plan.Disk -ReserveMB $Plan.ReserveMB) * 1MB }
+    else {
+        $available = if ($Plan.Action -eq 'WindowsOld') { $Plan.Partition.Free } else { $Plan.Partition.Size }
+        if ([string](Get-Disk -Number $Plan.Disk.Number).PartitionStyle -ne 'GPT') { Stop-Install -Code 10011 -Message 'The disk uses MBR and cannot boot in UEFI mode unless it is completely erased.' }
+        if (@(Get-PartitionInfo -Number $Plan.Disk.Number | Where-Object { $_.GptType -eq $script:EspType }).Count -eq 0) {
+            Stop-Install -Code 10011 -Message "Disk $($Plan.Disk.Number) has no EFI system partition."
+        }
+    }
+    if ($available -lt $RequiredBytes) {
+        Stop-Install -Code 10016 -Message ('{0:N1} GB are required and {1:N1} GB are available. The partition was not modified.' -f ($RequiredBytes / 1GB), ($available / 1GB))
+    }
+}
+
+function Initialize-Target {
+    # Prepares the target and returns the letter of each partition.
+    param([psobject]$Plan)
+    $disk = $Plan.Disk
+    if ($Plan.Action -eq 'Format') {
+        $letters = @(Get-FreeDriveLetter -Count 3)
+        $windowsMB = Get-WindowsPartitionMB -Disk $disk -ReserveMB $Plan.ReserveMB
+        Write-InstallLog -Message "Erasing and partitioning disk $($disk.Number)"
+        Invoke-DiskPart -Disk $disk -Command @(Get-DiskPartLayout -WindowsMB $windowsMB -WindowsLetter $letters[0] -SystemLetter $letters[1] -RecoveryLetter $letters[2])
+        if ($Plan.ReserveMB) {
+            # Quick format sends TRIM, so the SSD knows the reserved area is free. No noerr: if creation fails, diskpart stops.
+            Invoke-DiskPart -Disk $disk -AllowFailure -Command 'create partition primary', 'format quick fs=ntfs', 'delete partition override'
+            Write-InstallLog -Message ('SSD reserve: {0:N0} GB unpartitioned.' -f ($Plan.ReserveMB / 1024))
+        }
+        $target = @{ Windows = $letters[0]; System = $letters[1]; Recovery = $(if ($RecoveryPartitionMB -gt 0) { $letters[2] } else { '' }) }
+    } else {
+        $esp = Get-PartitionInfo -Number $disk.Number | Where-Object { $_.GptType -eq $script:EspType } | Select-Object -First 1
+        $target = @{ System = (Get-PartitionLetter -Disk $disk -Info $esp); Windows = ''; Recovery = '' }
+        if ($Plan.Action -eq 'Partition') {
+            Write-InstallLog -Message "Formatting partition $($Plan.Partition.Number) on disk $($disk.Number)"
+            Format-TargetPartition -Disk $disk -Info $Plan.Partition -Label 'Windows'
+            $Plan.Partition.Letter = ([string](Get-Partition -DiskNumber $disk.Number -PartitionNumber $Plan.Partition.Number).DriveLetter).Trim([char]0, ' ')
+            $target.Windows = Get-PartitionLetter -Disk $disk -Info $Plan.Partition
+        } else {
+            [void](Get-VerifiedPartition -Disk $disk -Info $Plan.Partition)
+            $target.Windows = $Plan.Partition.Letter
+            [void](Suspend-TargetBitLocker -Letter $target.Windows)
+            Move-WindowsToOld -Root "$($target.Windows):\"
+        }
+    }
+    foreach ($letter in @($target.Windows, $target.System)) { Assert-TargetVolume -Disk $disk -Letter $letter }
+    $target
+}
+
+function Install-WindowsImage {
+    param([string]$ImageFile, [int]$Index, [string]$Letter, [string]$ScratchDirectory)
+    $dism = Join-Path $env:SystemRoot 'System32\dism.exe'
+    $code = Invoke-ConsoleTool -FilePath $dism -ArgumentList '/Apply-Image', "/ImageFile:$ImageFile", "/Index:$Index", "/ApplyDir:${Letter}:\",
+        "/ScratchDir:$ScratchDirectory", "/LogPath:$(Join-Path $env:TEMP 'Win-Install-dism.log')"
+    if ($code -ne 0) { Stop-Install -Code 10014 -Message ('DISM exited with code {0} (0x{0:X8}).' -f $code) }
+    if (-not (Test-Path -LiteralPath "${Letter}:\Windows\System32\config\SYSTEM")) { Stop-Install -Code 10014 -Message 'The applied image does not contain Windows.' }
+}
+
+function Install-BootFile {
+    param([string]$WindowsLetter, [string]$SystemLetter)
+    $arguments = @("${WindowsLetter}:\Windows", '/s', "${SystemLetter}:", '/f', 'UEFI')
+    if ($BootSignature -eq 'CA2023') { $arguments += '/bootex' }
+    # First the bcdboot from the image itself, which knows its files; if it fails, the WinPE one.
+    $done = $false
+    foreach ($tool in "${WindowsLetter}:\Windows\System32\bcdboot.exe", (Join-Path $env:SystemRoot 'System32\bcdboot.exe')) {
+        if (-not (Test-Path -LiteralPath $tool)) { continue }
+        if ((Invoke-Tool -FilePath $tool -ArgumentList $arguments).ExitCode -eq 0) { $done = $true; break }
+    }
+    foreach ($file in 'EFI\Microsoft\Boot\bootmgfw.efi', 'EFI\Microsoft\Boot\BCD', 'EFI\Boot\bootx64.efi') {
+        if (-not (Test-Path -LiteralPath "${SystemLetter}:\$file")) { $done = $false; Write-InstallLog -Level WARN -Message "$file is missing from the EFI partition." }
+    }
+    if (-not $done) { Stop-Install -Code 10015 -Message 'Could not create the boot files. See the log for details.' }
+}
+
+function Assert-UnattendFile {
+    # Checked before touching the disk.
+    param([string]$Path)
+    $document = New-Object Xml.XmlDocument
+    try { $document.Load($Path) } catch { Stop-Install -Code 10002 -Message "$Path is not valid XML: $($_.Exception.Message)" }
+    if ($document.DocumentElement.LocalName -ne 'unattend' -or $document.DocumentElement.NamespaceURI -ne 'urn:schemas-microsoft-com:unattend') {
+        Stop-Install -Code 10002 -Message "$Path is not a Windows answer file."
+    }
+    $passes = @($document.GetElementsByTagName('settings') | ForEach-Object { $_.GetAttribute('pass') })
+    if (@($passes | Where-Object { @('specialize', 'oobeSystem') -contains $_ }).Count -eq 0) {
+        Stop-Install -Code 10002 -Message "$Path has no specialize or oobeSystem passes, which are the ones applied when installing an image."
+    }
+    if ($passes -contains 'windowsPE') { Write-InstallLog -Level WARN -Message 'The windowsPE pass of the answer file is ignored: Windows Setup is not used here.' }
+}
+
+function Get-OfflineImageState {
+    # Sysprep state of the applied image. Empty if it cannot be read.
+    param([string]$WindowsLetter)
+    $reg = Join-Path $env:SystemRoot 'System32\reg.exe'
+    $hive = 'HKLM\WinInstallSoftware'
+    if ((Invoke-Tool -FilePath $reg -ArgumentList 'load', $hive, "${WindowsLetter}:\Windows\System32\config\SOFTWARE").ExitCode -ne 0) { return '' }
+    try {
+        $result = Invoke-Tool -FilePath $reg -ArgumentList 'query', "$hive\Microsoft\Windows\CurrentVersion\Setup\State", '/v', 'ImageState'
+        [regex]::Match(($result.Output -join ' '), 'IMAGE_STATE_\w+').Value
+    } finally { [void](Invoke-Tool -FilePath $reg -ArgumentList 'unload', $hive) }
+}
+
+function Install-UnattendFile {
+    param([string]$Path, [string]$WindowsLetter)
+    $panther = "${WindowsLetter}:\Windows\Panther"
+    [void][IO.Directory]::CreateDirectory($panther)
+    # Panther\Unattend takes precedence: a file that came with the image would override the specified one.
+    foreach ($name in 'Unattend.xml', 'Autounattend.xml') {
+        $embedded = "$panther\Unattend\$name"
+        if (-not [IO.File]::Exists($embedded)) { continue }
+        [IO.File]::Copy($embedded, "$embedded.bak", $true)
+        [IO.File]::Delete($embedded)
+        Write-InstallLog -Level WARN -Message "The image came with its own $name. It was disabled (kept as $name.bak)."
+    }
+    [IO.File]::Copy($Path, "$panther\unattend.xml", $true)
+    Write-InstallLog -Message "Answer file copied: $Path"
+
+    $state = Get-OfflineImageState -WindowsLetter $WindowsLetter
+    Write-InstallLog -Level DEBUG -Message "Image state: $state"
+    switch -Regex ($state) {
+        'COMPLETE$' { Write-InstallLog -Level WARN -Message 'The image was captured without Sysprep: Windows WILL IGNORE the answer file.' }
+        'SPECIALIZE_RESEAL_TO_OOBE$' { Write-InstallLog -Level WARN -Message 'The image was captured with Sysprep without /generalize: the specialize pass of the answer file will not run.' }
+        'TO_AUDIT$' { Write-InstallLog -Level WARN -Message 'The image boots into audit mode: the OOBE settings in the answer file will not apply yet.' }
+    }
+}
+
+function Install-RecoveryImage {
+    # Not critical: if it fails, Windows uses the WinRE copy on its own partition.
+    param([string]$WindowsLetter, [string]$RecoveryLetter)
+    try {
+        $source = "${WindowsLetter}:\Windows\System32\Recovery\Winre.wim"
+        if (-not [IO.File]::Exists($source)) { Write-InstallLog -Level WARN -Message 'The image does not include WinRE.'; return }
+        $directory = "${RecoveryLetter}:\Recovery\WindowsRE"
+        [void][IO.Directory]::CreateDirectory($directory)
+        [IO.File]::Copy($source, "$directory\Winre.wim", $true)
+        $result = Invoke-Tool -FilePath "${WindowsLetter}:\Windows\System32\reagentc.exe" -ArgumentList '/setreimage', '/path', $directory, '/target', "${WindowsLetter}:\Windows"
+        if ($result.ExitCode -ne 0) { Write-InstallLog -Level WARN -Message "reagentc exited with code $($result.ExitCode)." }
+    } catch { Write-InstallLog -Level WARN -Message "Recovery partition not configured: $($_.Exception.Message)" }
+}
+
+function Save-InstallLog {
+    # Copies the logs to the media and, if the installation finished, to the new Windows.
+    param([string]$MediaDirectory, [string]$WindowsLetter)
+    $targets = @($MediaDirectory)
+    if ($WindowsLetter) { $targets += "${WindowsLetter}:\Windows\Panther" }
+    foreach ($target in @($targets | Where-Object { $_ })) {
+        try {
+            New-Item -Path $target -ItemType Directory -Force -WhatIf:$false -Confirm:$false | Out-Null
+            foreach ($file in @($script:LogFile, (Join-Path $env:TEMP 'Win-Install-dism.log'))) {
+                if (-not (Test-Path -LiteralPath $file)) { continue }
+                $name = if ($file -eq $script:LogFile) { Split-Path -Path $file -Leaf } else { (Split-Path -Path $script:LogFile -Leaf) -replace '\.log$', '-dism.log' }
+                Copy-Item -LiteralPath $file -Destination (Join-Path $target $name) -Force -WhatIf:$false -Confirm:$false
+            }
+        } catch { Write-Host "  Could not copy the log to ${target}: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+}
+#endregion
+
+# When dot-sourced (tests), only the functions are loaded.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+#region Main
+$mutex = $null
+$ownsMutex = $false
+$workDirectory = $null
+$finishedLetter = ''
+$relocated = $false
+$restart = $false
+
+try {
+    $script:LogFile = Join-Path $env:TEMP ('Win-Install-{0}-{1:yyyyMMdd-HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
+
+    # --- Configuration: command line > JSON > param() defaults ---
+    if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'Win-Install.json' }
+    elseif (-not (Test-Path -LiteralPath $ConfigPath)) { Stop-Install -Code 10002 -Message "$ConfigPath does not exist." }
+    $settings = @{}
+    if (Test-Path -LiteralPath $ConfigPath) {
+        $excluded = @([Management.Automation.PSCmdlet]::CommonParameters) + @([Management.Automation.PSCmdlet]::OptionalCommonParameters) + @('ConfigPath', 'NewCredential')
+        $allowed = @($MyInvocation.MyCommand.Parameters.Keys | Where-Object { $excluded -notcontains $_ })
+        $settings = Import-InstallConfig -Path $ConfigPath -AllowedName $allowed
+        foreach ($name in @($settings.Keys)) {
+            if ($PSBoundParameters.ContainsKey($name)) { continue }
+            # The variable keeps the type and validations declared in param().
+            try { Set-Variable -Name $name -Value $settings[$name] -WhatIf:$false -Confirm:$false }
+            catch { Stop-Install -Code 10002 -Message "Invalid value for $name in the JSON file: $($_.Exception.Message)" }
+        }
+        Write-InstallLog -Message "Configuration: $ConfigPath"
+    }
+
+    if ($NewCredential) {
+        $user = Read-Host 'User (DOMAIN\user or SERVER\user)'
+        $secret = Read-Host 'Password' -AsSecureString
+        if (-not $user) { Stop-Install -Code 10002 -Message 'The user name cannot be empty.' }
+        Write-Host "`nCopy this text to ObfuscatedCredential in Win-Install.json:`n" -ForegroundColor Cyan
+        ConvertTo-ObfuscatedCredential -Credential (New-Object Management.Automation.PSCredential($user, $secret)) -Key $ObfuscationKey
+        Write-Host "`nThis is obfuscation, not encryption: anyone with the media can recover it. Use a read-only account.`n" -ForegroundColor Yellow
+        return
+    }
+
+    # --- Environment ---
+    if (-not (Test-Path -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT')) {
+        Stop-Install -Code 10001 -Message 'This script only works inside WinPE. Outside WinPE, use only -NewCredential.'
+    }
+    if (-not $UnattendPath -and -not $PSBoundParameters.ContainsKey('UnattendPath') -and -not $settings.ContainsKey('UnattendPath')) {
+        $UnattendPath = Get-DefaultUnattend -ScriptDirectory $PSScriptRoot
+    }
+    Write-InstallLog -Message $(if ($UnattendPath) { "Answer file: $UnattendPath" } else { 'No answer file: first boot will ask the usual questions.' })
+
+    # --- The script is on a disk that can be formatted: continue from RAM ---
+    $relocationDisk = if ($RelocateScript) { Get-RelocationDisk -ScriptDirectory $PSScriptRoot } else { -1 }
+    if ($relocationDisk -ge 0) {
+        Write-InstallLog -Level WARN -Message "The script is on disk $relocationDisk. Copying it to RAM so that disk can be used. An image stored on it will not be used."
+        $copy = Copy-ScriptToMemory -ScriptFile $PSCommandPath -ConfigFile $ConfigPath -AnswerPath $UnattendPath -Destination (Join-Path $env:TEMP 'Win-Install.run')
+        $arguments = @{}
+        foreach ($name in $PSBoundParameters.Keys) { $arguments[$name] = $PSBoundParameters[$name] }
+        foreach ($name in $copy.Parameter.Keys) { $arguments[$name] = $copy.Parameter[$name] }
+        $env:WINPE_MEDIA = Split-Path -Path $copy.Script -Parent
+        Set-Location -LiteralPath $env:WINPE_MEDIA
+        [Environment]::CurrentDirectory = $env:WINPE_MEDIA
+        $relocated = $true
+        & $copy.Script @arguments
+        exit $LASTEXITCODE
+    }
+
+    # Set-Location does not change the process directory. If it stays on the disk being formatted, DISM fails when returning to it.
+    [Environment]::CurrentDirectory = $env:TEMP
+
+    $mutex = New-Object Threading.Mutex($false, 'Global\Win-Install')
+    try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+    if (-not $ownsMutex) { Stop-Install -Code 10003 -Message 'Another instance is already running.' }
+    foreach ($command in 'Get-Disk', 'Get-Partition', 'Get-PhysicalDisk', 'Get-WindowsImage') {
+        if (-not (Get-Command -Name $command -ErrorAction SilentlyContinue)) { Stop-Install -Code 10001 -Message "This WinPE does not include $command. Build it with WinPE-StorageWMI and WinPE-DismCmdlets." }
+    }
+    $active = @(Get-ActiveSource)
+    if ($active -contains 'Url' -and -not (Get-Command -Name $script:CurlExe -ErrorAction SilentlyContinue)) { Stop-Install -Code 10001 -Message 'This WinPE does not include curl.exe.' }
+    if ($active.Count -eq 0) { Stop-Install -Code 10002 -Message 'No image was specified (ImagePath, ImageUrl, or ImageSmbPath, listed in ImageSourceOrder).' }
+    if ($DiskMode -ne 'Menu' -and $active -contains 'Url' -and $ImageIndex -eq 0 -and -not $ImageName) {
+        # The editions in a URL image are known only after downloading it, when the disk is already prepared.
+        Stop-Install -Code 10002 -Message 'In unattended mode with ImageUrl, ImageIndex or ImageName is required.'
+    }
+    if ($ObfuscatedCredential) { $script:Credential = ConvertFrom-ObfuscatedCredential -Text $ObfuscatedCredential -Key $ObfuscationKey }
+    $ProgressPreference = 'SilentlyContinue'
+    if ($SignatureMode -ne 'Off') {
+        $script:TrustedKey = @(Import-TrustedKey -ScriptDirectory $PSScriptRoot)
+        if ($SignatureMode -eq 'Required' -and $script:TrustedKey.Count -eq 0) { Stop-Install -Code 10002 -Message "SignatureMode is Required but there is no public key ($PublicKeyFilter) next to the script." }
+    }
+
+    # --- Media and disks: the most important part first ---
+    $media = Get-InstallMedia -ScriptDirectory $PSScriptRoot
+    Write-InstallLog -Level DEBUG -Message "Script in $PSScriptRoot. WINPE_MEDIA=$($env:WINPE_MEDIA). Media: identified=$($media.Identified); drives=$($media.Letter -join ','); disks=$($media.DiskNumber -join ',')"
+    if (-not $media.Identified) { Write-InstallLog -Level WARN -Message 'Installation media not found. Continuing: the image can come from a URL or SMB. No disk that could be the media will be used.' }
+    $firmware = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType -ErrorAction SilentlyContinue
+    if (-not $firmware -or [int]$firmware.PEFirmwareType -ne 2) { Stop-Install -Code 10001 -Message 'WinPE did not boot in UEFI mode. Disable legacy boot (CSM) and boot again.' }
+    $inventory = @(Get-DiskInventory -Media $media)
+    Show-DiskList -Inventory $inventory
+    foreach ($disk in $inventory) { Write-InstallLog -Level DEBUG -Message "Disk $($disk.Number): $($disk.Fingerprint) | $($disk.BusType) | SSD=$($disk.IsSsd) | $($disk.Reason)" }
+    Assert-TargetAvailable -Inventory $inventory
+
+    $unattendFile = $null
+    if ($UnattendPath) {
+        $unattendFile = @(Get-UnattendCandidate -Path $UnattendPath -ScriptDirectory $PSScriptRoot -MediaLetter $media.Letter |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+        if ($unattendFile) {
+            Assert-UnattendFile -Path $unattendFile
+            # Copy in RAM, in case the media is removed while the image downloads.
+            $copy = Join-Path $env:TEMP 'Win-Install-unattend.xml'
+            if ($unattendFile -ne $copy) { [IO.File]::Copy($unattendFile, $copy, $true) }
+            $unattendFile = $copy
+        }
+        elseif ($UnattendPath -notmatch '^[\\/]' -or $media.Letter.Count -gt 0) { Stop-Install -Code 10002 -Message "Answer file not found: $UnattendPath" }
+        else { Write-InstallLog -Level WARN -Message 'Without the media there is no answer file: first boot will ask the usual questions.' }
+    }
+
+    # --- Image and plan: no changes yet (except what the user does in the manual menu) ---
+    $sources = @(Resolve-ImageSource -Media $media)
+    $required = Get-RequiredSpace -Source $sources
+    $plan = if ($DiskMode -eq 'Menu') { Show-InstallMenu -Inventory $inventory } else { Get-UnattendedPlan -Inventory $inventory }
+    Assert-PlanFeasible -Plan $plan -RequiredBytes $required
+
+    $what = switch ($plan.Action) {
+        'Format' { 'ERASE THE ENTIRE DISK' }
+        'Partition' { "FORMAT partition $($plan.Partition.Number)" }
+        'WindowsOld' { "move $($plan.Partition.Letter):\Windows to Windows.old" }
+    }
+    $summary = '{0}, SSD reserve {1:N0} GB, and install from {2}' -f $what, ($plan.ReserveMB / 1024), $sources[0].Type
+    $targetText = 'disk {0}: {1} ({2:N0} GB)' -f $plan.Disk.Number, $plan.Disk.Name, ($plan.Disk.Size / 1GB)
+    if ($SsdOverprovision -and -not $plan.ReserveMB -and $plan.Action -ne 'Partition') { Write-InstallLog -Message 'No SSD reserve is left: the disk is not an SSD, or the existing partitioning is kept.' }
+    if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary"; return }
+    Write-InstallLog -Message "Target: $targetText"
+    Write-InstallLog -Message "Action: $summary"
+    if ($DiskMode -ne 'Menu' -and -not (Wait-Countdown -Seconds $CountdownSec)) { Stop-Install -Code 10018 -Message 'Canceled by the user. No disk was modified.' }
+
+    # --- The disk is modified from here on ---
+    $target = Initialize-Target -Plan $plan
+    $workDirectory = "$($target.Windows):\Win-Install.tmp"
+    [void][IO.Directory]::CreateDirectory("$workDirectory\scratch")
+
+    $image = Get-SourceImage -Source $sources -Directory $workDirectory
+
+    $free = [long](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($target.Windows):'").FreeSpace
+    if ($free -lt $image.Detail.ExpandedSize + $FreeSpaceMarginGB * 1GB) { Stop-Install -Code 10016 -Message ('{0:N1} GB are left and the image takes {1:N1} GB.' -f ($free / 1GB), ($image.Detail.ExpandedSize / 1GB)) }
+
+    Write-InstallLog -Message "Applying $($image.Detail.Name) $($image.Detail.Version) (index $($image.Detail.Index))"
+    Install-WindowsImage -ImageFile $image.Path -Index $image.Detail.Index -Letter $target.Windows -ScratchDirectory "$workDirectory\scratch"
+    if ($unattendFile) { Install-UnattendFile -Path $unattendFile -WindowsLetter $target.Windows }
+    Write-InstallLog -Message 'Configuring boot'
+    Install-BootFile -WindowsLetter $target.Windows -SystemLetter $target.System
+    $script:OldState = $null   # New Windows ready: no longer undone
+    $finishedLetter = $target.Windows
+    if ($target.Recovery) { Install-RecoveryImage -WindowsLetter $target.Windows -RecoveryLetter $target.Recovery }
+    [void][IO.Directory]::CreateDirectory("$($target.Windows):\Windows\Panther")
+    [IO.File]::WriteAllText("$($target.Windows):\Windows\Panther\Win-Install.done", (Get-Date -Format 's'))
+    Write-InstallLog -Level OK -Message 'Windows installed.'
+    $restart = $AutoRestart
+} catch {
+    if ($script:ExitCode -eq 0) { $script:ExitCode = 10000 }
+    Write-InstallLog -Level ERROR -Message "$($_.Exception.Message) (code $($script:ExitCode))"
+    Write-InstallLog -Level DEBUG -Message $_.ScriptStackTrace
+    Restore-WindowsFromOld
+} finally {
+    if ($workDirectory -and [IO.Directory]::Exists($workDirectory)) {
+        try { [IO.Directory]::Delete($workDirectory, $true) } catch { Write-InstallLog -Level WARN -Message "Could not delete $workDirectory" }
+    }
+    Get-PSDrive -Name 'WinInstallSmb*' -ErrorAction SilentlyContinue | Remove-PSDrive -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
+    if (-not $NewCredential -and -not $relocated) {   # After relocation, the copy saves the logs
+        if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot 'logs' }
+        Save-InstallLog -MediaDirectory $LogPath -WindowsLetter $finishedLetter
+    }
+    if ($script:LogFile) { Remove-Item -LiteralPath $script:LogFile -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    if ($ownsMutex) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
+}
+# Outside try/finally: by now the logs are saved and the temporary files are deleted.
+if ($restart) {
+    Write-Host "The computer will restart in $RestartDelaySec seconds..." -ForegroundColor Green
+    Start-Sleep -Seconds $RestartDelaySec
+    Restart-Computer -Force
+}
+exit $script:ExitCode
+#endregion

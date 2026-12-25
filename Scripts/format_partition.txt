@@ -1,3 +1,0 @@
-select volume C
-format fs=ntfs quick
-assign letter=C
