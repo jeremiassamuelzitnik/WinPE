@@ -1,4 +1,4 @@
-Win-Install 1.6.1 - Windows 10/11 installation from WinPE
+Win-Install 1.7.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -14,7 +14,16 @@ Quick path
 1. Build WinPE with Builder\New-CustomWinPE.ps1.
 2. Prepare the Windows image and, optionally, sign it.
 3. Edit Media\scripts\Win-Install.json.
-4. Copy Media\scripts to the root of the media.
-5. Follow the tests in section 8 of the guide.
+4. If the image comes from an HTTPS server with your own CA or a self-signed
+   certificate, copy that certificate to Media\scripts\certs.
+5. Copy Media\scripts to the root of the media.
+6. Follow the tests in section 8 of the guide.
 
-Never copy the private signing key to the installation media.
+New in 1.7.0
+- WinPE asks for the user name and password if the web server or the share
+  requires them, also in unattended mode.
+- Only secure connections are accepted by default: HTTPS with a valid
+  certificate, and encrypted SMB. To change it: RequireSecureConnection.
+
+Never copy the private signing key, or the private key of a server certificate,
+to the installation media.

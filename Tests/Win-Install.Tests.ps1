@@ -30,6 +30,7 @@ Describe 'Win-Install.ps1' {
         Mock Get-PhysicalDisk { }
         Mock Get-BootSourceLetter { }
         Mock Connect-InstallNetwork { }
+        Mock Connect-ImageShare { }
     }
 
     Context 'Installation media identification' {
@@ -584,12 +585,12 @@ Describe 'Image folders' {
     It 'web listing: relative and absolute links, no other servers' {
         Mock Invoke-Curl {
             $file = [regex]::Match(($Option -join "`n"), 'output = "([^"]+)"').Groups[1].Value
-            [IO.File]::WriteAllText($file, '<a href="../">..</a><A HREF="/img/Win%2011.wim">x</A><a href="b.esd">b</a><a href="b.esd">b</a><a href="http://other/c.wim">c</a>')
-            New-Object psobject -Property @{ ExitCode = 0; Output = @('http://s/img/') }
+            [IO.File]::WriteAllText($file, '<a href="../">..</a><A HREF="/img/Win%2011.wim">x</A><a href="b.esd">b</a><a href="b.esd">b</a><a href="https://other/c.wim">c</a>')
+            New-Object psobject -Property @{ ExitCode = 0; Output = @('https://s/img/') }
         }
-        $list = @(Get-UrlFolderImage -Url 'http://s/img')
+        $list = @(Get-UrlFolderImage -Url 'https://s/img')
         ($list | ForEach-Object { $_.Name }) -join ',' | Should -Be 'Win 11.wim,b.esd'
-        $list[1].Location | Should -Be 'http://s/img/b.esd'
+        $list[1].Location | Should -Be 'https://s/img/b.esd'
     }
     It 'unattended: selects the only one that matches the filter' {
         $DiskMode = 'Format'; $ImageFilter = 'win11*'
@@ -614,15 +615,15 @@ Describe 'Image folders' {
         $script:Credential = 'x'
         Mock Invoke-Curl {
             [IO.File]::WriteAllText($SampleFile, '<a href="b.wim">b</a>')
-            [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 302 Found`r`nLocation: http://other/img/`r`n`r`nHTTP/1.1 200 OK`r`n")
+            [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 302 Found`r`nLocation: https://other/img/`r`n`r`nHTTP/1.1 200 OK`r`n")
             New-Object psobject -Property @{ ExitCode = 0; Output = @() }
         }
-        @(Get-UrlFolderImage -Url 'http://s/img/').Count | Should -Be 0
+        @(Get-UrlFolderImage -Url 'https://s/img/').Count | Should -Be 0
         $script:Credential = $null
-        @(Get-UrlFolderImage -Url 'http://s/img/')[0].Location | Should -Be 'http://other/img/b.wim'
+        @(Get-UrlFolderImage -Url 'https://s/img/')[0].Location | Should -Be 'https://other/img/b.wim'
     }
     It 'a media folder is listed and wins over the URL' {
-        $ImagePath = '/images'; $ImageUrl = 'http://s/a.wim'; $ImageSmbPath = ''; $DiskMode = 'Format'
+        $ImagePath = '/images'; $ImageUrl = 'https://s/a.wim'; $ImageSmbPath = ''; $DiskMode = 'Format'
         Mock Test-Path { $PathType -eq 'Container' }
         Mock Get-DirectoryImage { New-Image 'install.wim' }
         Mock Get-ImageDetail { 'detail' }
@@ -638,6 +639,238 @@ Describe 'Image folders' {
         $DiskMode = 'Menu'
         Mock Read-Choice { '2' }
         (Select-ImageFile -File (New-Image 'b.wim'), (New-Image 'a.wim') -Origin 'o').Name | Should -Be 'b.wim'
+    }
+}
+
+Describe 'Secure connections and credentials' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { }
+        Mock Write-Host { }
+        # Test certificates (EC P-256, valid until 2126). They have no private key and protect nothing.
+        $root = @'
+-----BEGIN CERTIFICATE-----
+MIIBlzCCAT2gAwIBAgIUAuGpm8v9ecsGiFBl26h5EczivP0wCgYIKoZIzj0EAwIw
+IDEeMBwGA1UEAwwVV2luLUluc3RhbGwgVGVzdCBSb290MCAXDTI2MTIyNjAyMTI0
+NFoYDzIxMjYxMjAyMDIxMjQ0WjAgMR4wHAYDVQQDDBVXaW4tSW5zdGFsbCBUZXN0
+IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQZsxICiSpT/yko1RGOYmA4
+g25xlIt5Mt9SV4tlQlxRLSlEJEV1bcd0rYG3PXbdp0xMTkzs4iZwha25jCEA2SvV
+o1MwUTAdBgNVHQ4EFgQUaAQooaXzmG88ctQ8hjKvpodtJKEwHwYDVR0jBBgwFoAU
+aAQooaXzmG88ctQ8hjKvpodtJKEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNIADBFAiEAzQJdbkukfXKXMBhhwLlWgaMZ/33W+o7FJsFzOExMgYQCIHrXcrs9
+saLwBcnMJnZuIK9YXhgUv0+h981yMB8HRx5R
+-----END CERTIFICATE-----
+'@
+        $leaf = @'
+-----BEGIN CERTIFICATE-----
+MIIBLTCB1AIUDX7D1MmWU3yZwMrJC9o7rhmRsFUwCgYIKoZIzj0EAwIwIDEeMBwG
+A1UEAwwVV2luLUluc3RhbGwgVGVzdCBSb290MCAXDTI2MTIyNjAyMTI0NFoYDzIx
+MjYxMjAyMDIxMjQ0WjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAARlkaG5yZu0AlIHXsm9ynYN+pZ4bUpde5fibFDsikyP6yNp1wBj
+lCF5JQoVhFHpsBBN7uBtOtHq9d9U3VKmFrLcMAoGCCqGSM49BAMCA0gAMEUCIQDj
+TicBzFf7CnxJHubfjGvh3GOkHQoLkqz2LLut4BBa1wIgeVbp9CH1EBSVi0p8PHf5
+DaCW5H4GtTiXr4LmmSknviA=
+-----END CERTIFICATE-----
+'@
+        function Get-FailureCode([scriptblock]$Action) {
+            $script:ExitCode = 0
+            try { & $Action | Out-Null } catch { return $script:ExitCode }
+            return 'no error'
+        }
+        function New-Answer([string[]]$User) {
+            # Answers for Read-Host: one user name per request. The password is always "secret".
+            $script:Users = $User; $script:Asked = 0
+        }
+        Mock Read-Host { $script:Asked++; $script:Users[$script:Asked - 1] } -ParameterFilter { -not $AsSecureString }
+        Mock Read-Host { $secure = New-Object Security.SecureString; 'secret'.ToCharArray() | ForEach-Object { $secure.AppendChar($_) }; $secure } -ParameterFilter { $AsSecureString }
+    }
+    BeforeEach {
+        $script:Credential = $null; $script:ServerCredential = @{}; $script:SkippedServer = @(); $script:SmbShare = @(); $script:CertificateFile = ''; $script:Asked = 0
+        $folder = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory((Join-Path $folder 'certs'))
+    }
+
+    Context 'RequireSecureConnection' {
+        It 'is on by default, and in the included JSON file' {
+            $command = Get-Command (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+            $command.ScriptBlock.Ast.ParamBlock.Parameters.Where({ $_.Name.VariablePath.UserPath -eq 'RequireSecureConnection' })[0].DefaultValue.Extent.Text | Should -Be '$true'
+            (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.json') -Raw | ConvertFrom-Json).RequireSecureConnection | Should -Be $true
+        }
+        It 'secure <Secure>, image <Image>, signature <Signature> -> <Expected>' -TestCases @(
+            @{ Secure = $true; Image = 'http://s/a.wim'; Signature = ''; Source = 'Url'; Expected = 10002 }
+            @{ Secure = $true; Image = 'https://s/a.wim'; Signature = 'http://s/sig/'; Source = 'Url'; Expected = 10002 }
+            @{ Secure = $true; Image = 'https://s/a.wim'; Signature = ''; Source = 'Url'; Expected = 'no error' }
+            @{ Secure = $true; Image = 'http://s/a.wim'; Signature = ''; Source = 'Media'; Expected = 'no error' }
+            @{ Secure = $false; Image = 'http://s/a.wim'; Signature = 'http://s/sig/'; Source = 'Url'; Expected = 'no error' }) {
+            param($Secure, $Image, $Signature, $Source, $Expected)
+            $RequireSecureConnection = $Secure; $ImageUrl = $Image; $ImageSignaturePath = $Signature
+            Get-FailureCode { Assert-SecureSetting -Source $Source } | Should -Be $Expected
+        }
+        It 'curl checks the certificate, and only skips it if allowed' {
+            $script:CertificateFile = 'X:\t\c.pem'
+            $option = @(Get-CurlSecurityOption)
+            $option | Should -Not -Contain 'insecure'
+            $option | Should -Contain 'proto = "=https"'
+            $option | Should -Contain 'cacert = "X:/t/c.pem"'
+            $RequireSecureConnection = $false
+            @(Get-CurlSecurityOption) | Should -Contain 'insecure'
+        }
+        It 'curl error <Curl> -> <Expected>' -TestCases @(@{ Curl = 60; Expected = 10022 }, @{ Curl = 1; Expected = 10022 }, @{ Curl = 35; Expected = 10022 }, @{ Curl = 7; Expected = 'no error' }) {
+            param($Curl, $Expected)
+            Mock Invoke-CurlOnce { New-Object psobject -Property @{ ExitCode = $Curl; Output = @() } }
+            Get-FailureCode { Invoke-Curl -Url 'https://s/a.wim' } | Should -Be $Expected
+        }
+        It 'a folder listing does not offer http:// links' {
+            Mock Invoke-Curl { [IO.File]::WriteAllText($SampleFile, '<a href="http://s/a.wim">a</a><a href="b.wim">b</a>'); New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+            @(Get-UrlFolderImage -Url 'https://s/img/' | ForEach-Object { $_.Name }) -join ',' | Should -Be 'b.wim'
+        }
+    }
+
+    Context 'Server certificates' {
+        It 'loads a <Kind> root next to the script and prepares the file for curl' -TestCases @(@{ Kind = 'PEM' }, @{ Kind = 'DER' }) {
+            param($Kind)
+            $file = Join-Path (Join-Path $folder 'certs') 'root.cer'
+            if ($Kind -eq 'PEM') { [IO.File]::WriteAllText($file, $root) }
+            else { [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String(($root -replace '-----[A-Z ]+-----|\s', ''))) }
+            @(Import-ServerCertificate -ScriptDirectory $folder -MediaLetter @())[0].Subject | Should -Be 'CN=Win-Install Test Root'
+            @(ConvertFrom-CertificateFile -Path $script:CertificateFile).Count | Should -Be 1
+            Remove-Item -LiteralPath $script:CertificateFile
+        }
+        It 'without certificates, uses the roots of WinPE' {
+            @(Import-ServerCertificate -ScriptDirectory $folder -MediaLetter @()).Count | Should -Be 0
+            $script:CertificateFile | Should -Be ''
+        }
+        It 'rejects <Case>' -TestCases @(
+            @{ Case = 'a server certificate without its root'; Name = 'a.cer'; Content = 'LEAF' }
+            @{ Case = 'a damaged file'; Name = 'a.pem'; Content = 'x' }
+            @{ Case = 'a private key'; Name = 'a.pem'; Content = "-----BEGIN PRIVATE KEY-----`nAA==`n-----END PRIVATE KEY-----" }
+            @{ Case = 'a PFX file'; Name = 'a.pfx'; Content = 'x' }) {
+            param($Case, $Name, $Content)
+            if ($Content -eq 'LEAF') { $Content = $leaf }
+            [IO.File]::WriteAllText((Join-Path (Join-Path $folder 'certs') $Name), $Content)
+            Get-FailureCode { Import-ServerCertificate -ScriptDirectory $folder -MediaLetter @() } | Should -Be 10002
+        }
+        It 'a file that was specified must exist' {
+            $ServerCertificatePath = 'missing.cer'
+            Get-FailureCode { Get-ServerCertificateFile -ScriptDirectory $folder -MediaLetter @() } | Should -Be 10002
+        }
+        It 'the certificates go with the script when it is copied to RAM' {
+            [IO.File]::WriteAllText((Join-Path (Join-Path $folder 'certs') 'root.cer'), $root)
+            [IO.File]::WriteAllText((Join-Path $folder 'Win-Install.ps1'), 'x')
+            Mock Get-InstallMedia { New-Object psobject -Property @{ Letter = @('C') } }
+            $copy = Copy-ScriptToMemory -ScriptFile (Join-Path $folder 'Win-Install.ps1') -ConfigFile '' -AnswerPath '' -Destination (Join-Path $TestDrive 'ram3')
+            Test-Path -LiteralPath (Join-Path $copy.Parameter.ServerCertificatePath 'root.cer') | Should -Be $true
+        }
+        It 'curl <Version> with certificates -> <Expected>' -TestCases @(@{ Version = '7.55.1'; Expected = 10001 }, @{ Version = '8.9.1'; Expected = 'no error' }) {
+            param($Version, $Expected)
+            $script:CertificateFile = 'c.pem'
+            Mock Invoke-Tool { New-Object psobject -Property @{ ExitCode = 0; Output = @("curl $Version (Windows) libcurl/$Version Schannel") } }
+            Get-FailureCode { Assert-CurlVersion } | Should -Be $Expected
+        }
+    }
+
+    Context 'Credentials for a web server' {
+        BeforeEach {
+            # Accepts only the user name "good".
+            Mock Invoke-CurlOnce {
+                $ok = $Credential -and $Credential.UserName -eq 'good'
+                [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 $(if ($ok) { '200 OK' } else { '401 Unauthorized' })`r`n`r`n")
+                New-Object psobject -Property @{ ExitCode = $(if ($ok) { 0 } else { 22 }); Output = @() }
+            }
+        }
+        It 'asks with DiskMode <DiskMode>, and again if they are rejected' -TestCases @(@{ DiskMode = 'Menu' }, @{ DiskMode = 'Format' }, @{ DiskMode = 'WindowsOld' }) {
+            param($DiskMode)
+            New-Answer 'bad', 'good'
+            (Invoke-Curl -Url 'https://s/a.wim').ExitCode | Should -Be 0
+            $script:Asked | Should -Be 2
+            (Invoke-Curl -Url 'https://s/a.wim.sig.json').ExitCode | Should -Be 0   # Not requested again
+            $script:Asked | Should -Be 2
+        }
+        It 'asks if ObfuscatedCredential is rejected, and not if it is accepted' {
+            $script:Credential = New-Object Management.Automation.PSCredential('good', (New-Object Security.SecureString))
+            [void](Invoke-Curl -Url 'https://s/a.wim')
+            $script:Asked | Should -Be 0
+            $script:Credential = New-Object Management.Automation.PSCredential('old', (New-Object Security.SecureString))
+            New-Answer 'good'
+            (Invoke-Curl -Url 'https://s/a.wim').ExitCode | Should -Be 0
+            $script:Asked | Should -Be 1
+        }
+        It 'without a user name, the source is skipped and it does not ask again' {
+            New-Answer '', 'good'
+            Get-FailureCode { Resolve-UrlImage -Url 'https://s/images' } | Should -Be 10021
+            $script:Asked | Should -Be 1
+        }
+        It 'does not ask for another server after a redirect' {
+            Mock Invoke-CurlOnce {
+                [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 302 Found`r`nLocation: https://other/a.wim`r`n`r`nHTTP/1.1 401 Unauthorized`r`n`r`n")
+                New-Object psobject -Property @{ ExitCode = 22; Output = @() }
+            }
+            Get-FailureCode { Invoke-Curl -Url 'https://s/a.wim' } | Should -Be 10021
+            $script:Asked | Should -Be 0
+        }
+        It 'the time spent typing does not count' {
+            $script:CheckWatch = [Diagnostics.Stopwatch]::StartNew()
+            Mock Read-Host { Start-Sleep -Milliseconds 700; 'good' } -ParameterFilter { -not $AsSecureString }
+            Request-ServerCredential -Server 's' -Reason 'x'
+            $script:CheckWatch.ElapsedMilliseconds | Should -BeLessThan 500
+            $script:CheckWatch.IsRunning | Should -Be $true
+            $script:CheckWatch = $null
+        }
+    }
+
+    Context 'SMB shares' {
+        BeforeEach {
+            $script:Hardened = @(); $script:Closed = @()
+            Mock Enable-SmbEncryption { $script:Hardened += $Server }
+            Mock Disconnect-ImageShare { $script:Closed += $Name }
+            Mock Connect-SmbShare { if (-not $Credential) { 1272 } elseif ($Credential.UserName -eq 'good') { 0 } else { 1326 } }
+        }
+        It 'asks for credentials in unattended mode, and again if they are rejected' {
+            $DiskMode = 'Format'
+            New-Answer 'bad', 'good'
+            Connect-ImageShare -Path '\\s\r\a.wim'
+            Connect-ImageShare -Path '\\s\r\b.wim'
+            $script:Asked | Should -Be 2
+            Assert-MockCalled Connect-SmbShare -Times 3 -Exactly -Scope It
+        }
+        It 'requires encryption, except if RequireSecureConnection is false' {
+            New-Answer 'good'
+            Connect-ImageShare -Path '\\s\r\a.wim'
+            $script:Hardened | Should -Be 's'
+            $script:Hardened = @(); $script:SmbShare = @(); $RequireSecureConnection = $false
+            Connect-ImageShare -Path '\\s\r\a.wim'
+            $script:Hardened.Count | Should -Be 0
+        }
+        It 'error <Code> does not ask for credentials: <Expected>' -TestCases @(@{ Code = 53; Expected = 10008 }, @{ Code = 1219; Expected = 10008 }, @{ Code = 50; Expected = 10022 }) {
+            param($Code, $Expected)
+            $script:Credential = New-Object Management.Automation.PSCredential('good', (New-Object Security.SecureString))
+            Mock Connect-SmbShare { $Code }
+            Get-FailureCode { Connect-ImageShare -Path '\\s\r\a.wim' } | Should -Be $Expected
+            $script:Asked | Should -Be 0
+        }
+        It 'asks for another account if the current one cannot read the file' {
+            $script:Denied = $true
+            Mock Test-SmbServer { $true }
+            Mock Test-SmbDenied { $script:Denied; $script:Denied = $false }
+            Mock Test-Path { $PathType -eq 'Leaf' }
+            Mock Get-Item { New-Object psobject -Property @{ Length = 5 } }
+            $script:Credential = New-Object Management.Automation.PSCredential('good', (New-Object Security.SecureString))
+            New-Answer 'good'
+            (Resolve-SmbImage -Path '\\s\r\a.wim').Name | Should -Be 'a.wim'
+            $script:Asked | Should -Be 1
+            $script:Closed | Should -Contain '\\s\r'
+        }
+        It 'Quic: uses "net use" and does not check port 445' {
+            $SmbTransport = 'Quic'
+            Mock Connect-QuicShare { 0 }
+            Test-SmbServer -Path '\\192.0.2.1\r\a.wim' | Should -Be $true
+            Connect-ImageShare -Path '\\s\r\a.wim'
+            Assert-MockCalled Connect-QuicShare -Times 1 -Exactly -Scope It
+            Assert-MockCalled Connect-SmbShare -Times 0 -Exactly -Scope It
+        }
+        It 'the Windows functions can be defined without the C# compiler' {
+            @((Get-NetworkApi).GetMethods() | Where-Object { $_.Name -like 'WNet*' }).Count | Should -Be 2
+        }
     }
 }
 

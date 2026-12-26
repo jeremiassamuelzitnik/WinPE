@@ -8,7 +8,7 @@
   "ImageSourceOrder": ["Media", "Url", "Smb"],
 
   "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each can be a .wim/.esd file or a folder; a web folder ends in / and needs directory listing enabled.",
-  "_ImageExamples": "/images | http://server/images/ | //server/share/images",
+  "_ImageExamples": "/images | https://server/images/ | //server/share/images",
   "ImagePath": "/sources/install.wim",
   "ImageUrl": "",
   "ImageSmbPath": "",
@@ -22,14 +22,23 @@
 
   "_SignatureMode": "Auto = if there are public keys (*.pub.json) next to the script, require a valid signature or a matching ImageHash | Required = only a valid signature | Off = ignore signatures",
   "SignatureMode": "Auto",
-  "_ImageSignaturePath": "Signature file or folder: http://server/signatures/ | //server/share/signatures | /signatures (media). Empty = next to the image (install.wim.sig.json).",
+  "_ImageSignaturePath": "Signature file or folder: https://server/signatures/ | //server/share/signatures | /signatures (media). Empty = next to the image (install.wim.sig.json).",
   "ImageSignaturePath": "",
 
   "_Edition": "Index or name. Required in unattended mode if the image has several editions or comes from a URL.",
   "ImageIndex": 0,
   "ImageName": "",
 
-  "_ObfuscatedCredential": "Generate with: Win-Install.ps1 -NewCredential. Empty = no authentication.",
+  "_RequireSecureConnection": "true = only HTTPS with a valid certificate, and encrypted SMB | false = also accept http://, HTTPS without checking the certificate, and SMB without encryption",
+  "RequireSecureConnection": true,
+
+  "_ServerCertificatePath": "Certificate file, or folder with certificates (.cer, .crt, .pem, .der), of the root CA of the server, or of the server itself if it is self-signed. Never private keys. Name only = next to the script; with a leading / = on the media. No files = use the roots included in WinPE.",
+  "ServerCertificatePath": "certs",
+
+  "_SmbTransport": "Tcp = normal SMB, port 445 | Quic = SMB over QUIC, UDP port 443, with a server certificate (WinPE based on Windows 11)",
+  "SmbTransport": "Tcp",
+
+  "_ObfuscatedCredential": "Account for the web server and the share. Generate with: Win-Install.ps1 -NewCredential. Empty or rejected = ask on the screen when the server requires it, also in unattended mode.",
   "ObfuscatedCredential": "",
 
   "_SsdOverprovision": "true = leave OverprovisionPercent unpartitioned, only if the disk is an SSD. The menu starts with this value and can change it.",

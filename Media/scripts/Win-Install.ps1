@@ -18,12 +18,17 @@
     (install.wim.sig.json, next to the image or in ImageSignaturePath) or match ImageHash. See SignatureMode.
     Keys and signatures are created with Manage-ImageSigning.ps1.
 
+    SECURE CONNECTIONS: with RequireSecureConnection (the default), http:// is refused, the HTTPS certificate must be valid,
+    and SMB must be encrypted. Certificates that WinPE does not know go in the certs folder next to this script (ServerCertificatePath).
+    CREDENTIALS: if a web server or a share asks for them, or rejects ObfuscatedCredential, they are requested on the screen,
+    also in unattended mode. This happens before any disk is modified.
+
     CONFIGURATION: WinPE calls this script without parameters. Values are taken, from highest to lowest priority, from:
     the command line, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 1.6.1 (2026-12-25)
+    Version     : 1.7.0 (2026-12-25)
     Author      : <fill in>
 
     Exit codes:
@@ -49,6 +54,8 @@
         10018  Canceled by the user
         10019  This computer was installed very recently (reinstall loop protection)
         10020  Image signature missing or not valid
+        10021  The server asks for credentials and none were entered
+        10022  A secure connection could not be established
 
 .EXAMPLE
     .\Win-Install.ps1
@@ -83,7 +90,7 @@ param(
     [string]$ImagePath = '\sources\install.wim',
 
     # http(s) URL of a file or a folder (ending in /, with directory listing enabled on the server).
-    # The certificate is not validated: sign the image or set ImageHash.
+    # http:// is accepted only if RequireSecureConnection is $false.
     [ValidatePattern('^$|^https?://\S+$')]
     [string]$ImageUrl = '',
 
@@ -122,12 +129,28 @@ param(
     [int]$ImageIndex = 0,
     [string]$ImageName = '',
 
-    # Obfuscated user name and password for the URL and SMB, generated with -NewCredential. Empty = no authentication.
+    # Obfuscated user name and password for the URL and SMB, generated with -NewCredential.
+    # Empty, or rejected by the server: they are requested on the screen, also in unattended mode.
     [string]$ObfuscatedCredential = '',
 
     # Obfuscation key. Must be the same when generating and installing. This is NOT secure encryption: it travels with the script.
     [ValidateNotNullOrEmpty()]
     [string]$ObfuscationKey = 'Win-Install-2026',
+
+    # $true: only secure connections. HTTPS with a valid certificate (TLS 1.2 or later), and SMB 3 with encryption.
+    # $false: also accepts http://, HTTPS without checking the certificate, and SMB without encryption.
+    [bool]$RequireSecureConnection = $true,
+
+    # Certificates that identify the server: a file, or a folder with .cer, .crt, .pem, or .der files. Never private keys.
+    # Name only: next to the script. With a leading \: on the media. Put the root CA certificate, or the server certificate if it is self-signed.
+    # If there are any, HTTPS trusts only them. Without them, the roots included in WinPE are used.
+    [ValidatePattern('^$|^([A-Za-z]:)?[^:*?"<>|]+$')]
+    [string]$ServerCertificatePath = 'certs',
+
+    # Tcp: normal SMB (port 445). It has no server certificate; the connection is encrypted with SMB 3.
+    # Quic: SMB over QUIC (UDP 443), protected with TLS and a server certificate. Requires WinPE based on Windows 11 and a server that supports it.
+    [ValidateSet('Tcp', 'Quic')]
+    [string]$SmbTransport = 'Tcp',
 
     # Leaves a percentage of the disk unpartitioned, only if it is confirmed to be an SSD. The menu starts with this value and can change it.
     [bool]$SsdOverprovision = $true,
@@ -227,7 +250,13 @@ $ErrorActionPreference = 'Stop'
 $script:ExitCode = 0
 $script:LogFile = $null
 $script:CurlExe = 'curl.exe'
-$script:Credential = $null
+$script:Credential = $null       # From ObfuscatedCredential: valid for every configured server
+$script:ServerCredential = @{}   # Entered on the screen, by server. Only in memory
+$script:SkippedServer = @()      # Servers for which no credentials were entered, to avoid asking again
+$script:CheckWatch = $null       # Time limit in progress. It is paused while credentials are requested
+$script:CertificateFile = ''     # Certificates of ServerCertificatePath, in the format curl needs
+$script:SmbShare = @()           # Connected shares
+$script:NetworkApi = $null
 $script:TrustedKey = @()          # Public keys found next to the script
 $script:ChosenName = ''          # Edition chosen in the menu, to avoid asking twice
 $script:OldState = $null          # Move to Windows.old in progress, so it can be undone
@@ -496,7 +525,7 @@ function Get-RelocationDisk {
 }
 
 function Copy-ScriptToMemory {
-    # Copies the script, configuration, public keys, signatures, Wi-Fi profiles, and answer file. Returns the script path and the parameters that change.
+    # Copies the script, configuration, public keys, signatures, server certificates, Wi-Fi profiles, and answer file. Returns the script path and the parameters that change.
     param([string]$ScriptFile, [string]$ConfigFile, [string]$AnswerPath, [string]$Destination)
     [void][IO.Directory]::CreateDirectory($Destination)
     $result = @{ Script = (Join-Path $Destination (Split-Path -Path $ScriptFile -Leaf)); Parameter = @{} }
@@ -515,6 +544,12 @@ function Copy-ScriptToMemory {
         $result.Parameter['WifiProfilePath'] = Join-Path $Destination 'wifi'
         [void][IO.Directory]::CreateDirectory($result.Parameter['WifiProfilePath'])
         foreach ($file in @($profiles | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter '*.xml' -File })) { [IO.File]::Copy($file.FullName, (Join-Path $result.Parameter['WifiProfilePath'] $file.Name), $true) }
+    }
+    $certificates = @(Get-ServerCertificateFile -ScriptDirectory $scriptDirectory -MediaLetter $letters)
+    if ($certificates.Count -gt 0) {
+        $result.Parameter['ServerCertificatePath'] = Join-Path $Destination 'certs'
+        [void][IO.Directory]::CreateDirectory($result.Parameter['ServerCertificatePath'])
+        foreach ($file in $certificates) { [IO.File]::Copy($file, (Join-Path $result.Parameter['ServerCertificatePath'] (Split-Path -Path $file -Leaf)), $true) }
     }
     if ($AnswerPath) {
         $found = @(Get-UnattendCandidate -Path $AnswerPath -ScriptDirectory $scriptDirectory -MediaLetter $letters |
@@ -1066,6 +1101,136 @@ function Read-ImageSignature {
 }
 #endregion
 
+#region Secure connections and credentials
+function Get-ServerCertificateFile {
+    # Files of ServerCertificatePath. A missing folder is normal; a missing file is an error.
+    param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
+    if (-not $ServerCertificatePath) { return }
+    $candidates = @(Get-UnattendCandidate -Path $ServerCertificatePath -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)
+    $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+    if ($file) { return $file }
+    if ($ServerCertificatePath -match '\.(cer|crt|pem|der)$') { Stop-Install -Code 10002 -Message "Server certificate not found: $ServerCertificatePath" }
+    foreach ($folder in @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container })) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $folder -File | Sort-Object -Property Name)) {
+            if ($item.Extension -match '^\.(pfx|p12|key)$') { Stop-Install -Code 10002 -Message "$($item.Name) contains a private key. Remove it from the media: only the public certificate is needed." }
+            if ($item.Extension -match '^\.(cer|crt|pem|der)$') { $item.FullName }
+        }
+    }
+}
+
+function ConvertFrom-CertificateFile {
+    # Certificates in a PEM (one or several) or DER file.
+    param([string]$Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    if ($text -match 'PRIVATE KEY-----') { throw 'it contains a private key. Remove it from the media: only the public certificate is needed' }
+    $blocks = [regex]::Matches($text, '(?s)-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----')
+    if ($blocks.Count -eq 0) { return (New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, $bytes)) }
+    foreach ($block in $blocks) {
+        New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, [Convert]::FromBase64String(($block.Groups[1].Value -replace '\s', '')))
+    }
+}
+
+function Test-SelfSigned {
+    param([Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    [Convert]::ToBase64String($Certificate.SubjectName.RawData) -ceq [Convert]::ToBase64String($Certificate.IssuerName.RawData)
+}
+
+function Import-ServerCertificate {
+    # Loads the certificates and writes them to a file for curl. A damaged file is an error, so that it cannot go unnoticed.
+    param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
+    $certificates = @()
+    foreach ($file in @(Get-ServerCertificateFile -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)) {
+        $name = Split-Path -Path $file -Leaf
+        try { $loaded = @(ConvertFrom-CertificateFile -Path $file) }
+        catch { Stop-Install -Code 10002 -Message "Could not load server certificate ${name}: $($_.Exception.Message)" }
+        foreach ($certificate in $loaded) {
+            Write-InstallLog -Message "Server certificate: $name ($($certificate.Subject), until $($certificate.NotAfter.ToString('yyyy-MM-dd')), $($certificate.Thumbprint))"
+            if ((Get-Date) -lt $certificate.NotBefore -or (Get-Date) -gt $certificate.NotAfter) {
+                Write-InstallLog -Level WARN -Message "$name is not valid on the date of this computer ($(Get-Date -Format 'yyyy-MM-dd HH:mm')). Check the certificate and the clock."
+            }
+        }
+        $certificates += $loaded
+    }
+    if ($certificates.Count -eq 0) { return }
+    # Windows builds the chain up to a root. A certificate issued by a CA proves nothing without that CA.
+    if (@($certificates | Where-Object { Test-SelfSigned -Certificate $_ }).Count -eq 0) {
+        Stop-Install -Code 10002 -Message "The server certificates do not include a root. Add the certificate of the root CA above '$($certificates[0].Issuer)'."
+    }
+    $lines = foreach ($certificate in $certificates) {
+        '-----BEGIN CERTIFICATE-----'
+        [Convert]::ToBase64String($certificate.RawData) -split '(.{64})' | Where-Object { $_ }
+        '-----END CERTIFICATE-----'
+    }
+    $script:CertificateFile = Join-Path $env:TEMP 'Win-Install-certs.pem'
+    [IO.File]::WriteAllLines($script:CertificateFile, [string[]]$lines, [Text.Encoding]::ASCII)
+    $certificates
+}
+
+function Add-TrustedCertificate {
+    # SMB over QUIC uses the Windows certificate store. In WinPE it is in RAM: the change is lost on restart.
+    param([AllowEmptyCollection()] [object[]]$Certificate)
+    foreach ($item in $Certificate) {
+        $name = if (Test-SelfSigned -Certificate $item) { 'Root' } else { 'CA' }
+        $store = New-Object Security.Cryptography.X509Certificates.X509Store($name, 'LocalMachine')
+        $store.Open('ReadWrite')
+        try { $store.Add($item) } finally { $store.Close() }
+    }
+}
+
+function Assert-SecureSetting {
+    # Stops at the beginning if the configuration asks for something that is not secure. Redirects are checked by curl.
+    param([AllowEmptyCollection()] [string[]]$Source)
+    if (-not $RequireSecureConnection) {
+        Write-InstallLog -Level WARN -Message 'RequireSecureConnection is false: http://, unchecked certificates, and SMB without encryption are accepted.'
+        return
+    }
+    $plain = @()
+    if ($Source -contains 'Url' -and $ImageUrl -match '^http://') { $plain += 'ImageUrl' }
+    if ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^http://') { $plain += 'ImageSignaturePath' }
+    if ($plain.Count -gt 0) { Stop-Install -Code 10002 -Message "$($plain -join ' and ') uses http://, which is not secure. Use https://, or set RequireSecureConnection to false." }
+}
+
+function Assert-CurlVersion {
+    # The curl included in Windows accepts a certificate file since version 7.60.
+    if (-not $script:CertificateFile -or -not $RequireSecureConnection) { return }
+    $text = [string](@((Invoke-Tool -FilePath $script:CurlExe -ArgumentList '--version').Output) | Select-Object -First 1)
+    if ($text -match '^curl (\d+\.\d+)' -and [version]$Matches[1] -lt [version]'7.60') {
+        Stop-Install -Code 10001 -Message "curl $($Matches[1]) cannot use the certificates in ServerCertificatePath. Build WinPE again with a newer curl.exe (-CurlPath)."
+    }
+}
+
+function Get-ServerCredential {
+    # Credential for a server: the one entered on the screen or, otherwise, ObfuscatedCredential.
+    param([string]$Server)
+    if ($script:ServerCredential.ContainsKey($Server)) { $script:ServerCredential[$Server] } else { $script:Credential }
+}
+
+function Request-ServerCredential {
+    # Asks for the credentials of a server, also in unattended mode: without them that source cannot be used.
+    param([string]$Server, [string]$Reason)
+    if ($script:SkippedServer -contains $Server) { Stop-Install -Code 10021 -Message "$Server asks for credentials and none were entered" }
+    $watch = $script:CheckWatch
+    $paused = $watch -and $watch.IsRunning
+    if ($paused) { $watch.Stop() }
+    $user = ''; $password = $null
+    try {
+        Write-InstallLog -Level WARN -Message "${Server}: $Reason. Waiting for a user name and password."
+        Write-Host "`n  CREDENTIALS FOR $Server" -ForegroundColor Cyan
+        $user = ([string](Read-Host '  User (DOMAIN\user or SERVER\user; Enter = do not use this server)')).Trim()
+        if ($user) { $password = Read-Host '  Password' -AsSecureString }
+    } catch {
+        Write-InstallLog -Level WARN -Message "Credentials cannot be requested: $($_.Exception.Message)"
+        $user = ''
+    } finally { if ($paused) { $watch.Start() } }
+    if (-not $user) {
+        $script:SkippedServer += $Server
+        Stop-Install -Code 10021 -Message "$Server asks for credentials and none were entered"
+    }
+    $script:ServerCredential[$Server] = New-Object Management.Automation.PSCredential($user, $password)
+}
+#endregion
+
 #region Image
 function Test-WimHeader {
     # WIM and ESD files start with "MSWIM". Detects error pages downloaded with status 200.
@@ -1143,14 +1308,79 @@ function Get-SafeUrl {
     ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
 }
 
+function Get-HttpStatus {
+    # Status of the last response: with redirects or authentication there are several.
+    param([string]$HeaderFile)
+    if (-not (Test-Path -LiteralPath $HeaderFile)) { return 0 }
+    $status = [regex]::Matches([string](Get-Content -LiteralPath $HeaderFile -Raw), '(?m)^HTTP/\S+\s+(\d{3})')
+    if ($status.Count -gt 0) { [int]$status[$status.Count - 1].Groups[1].Value } else { 0 }
+}
+
+function Get-FinalUrl {
+    # Address that answered, after following the redirects.
+    param([Uri]$Url, [string]$HeaderFile)
+    if (Test-Path -LiteralPath $HeaderFile) {
+        foreach ($line in @(Get-Content -LiteralPath $HeaderFile)) {
+            $next = $null
+            if ($line -match '^location:\s*(\S+)' -and [Uri]::TryCreate($Url, $Matches[1], [ref]$next)) { $Url = $next }
+        }
+    }
+    $Url
+}
+
+function Get-CurlSecurityOption {
+    # Certificate revocation is not checked: the revocation lists are usually out of reach from WinPE and would use up the time limit.
+    if (-not $RequireSecureConnection) { return 'insecure', 'proto = "=http,https"' }
+    'proto = "=https"', 'tlsv1.2', 'ssl-no-revoke'
+    if ($script:CertificateFile) { 'cacert = "{0}"' -f ($script:CertificateFile -replace '\\', '/') }
+}
+
 function Invoke-Curl {
-    # Options go in a temporary file in RAM so the password does not appear on the command line or in the log.
+    # Runs curl. If the server asks for credentials or rejects them, requests them and tries again.
     param([Parameter(Mandatory = $true)] [string]$Url, [string[]]$Option = @(), [switch]$ShowProgress, [string]$SampleFile = '', [string]$HeaderFile = '', [long]$SampleByte = 5)
+    $server = ([Uri]$Url).Host
+    $ownHeader = ''
+    if (-not $HeaderFile) {
+        $HeaderFile = $ownHeader = Join-Path $env:TEMP ('h-{0}.txt' -f [Guid]::NewGuid().ToString('N'))
+        $Option += "dump-header = `"$($HeaderFile -replace '\\', '/')`""
+    }
+    try {
+        while ($true) {
+            $credential = Get-ServerCredential -Server $server
+            # curl prefers the user name in the address. If another one was entered, that one must be used.
+            if ($script:ServerCredential.ContainsKey($server)) { $Url = $Url -replace '^(https?://)[^/@]*@', '$1' }
+            $result = Invoke-CurlOnce -Url $Url -Option $Option -Credential $credential -ShowProgress:$ShowProgress -SampleFile $SampleFile -HeaderFile $HeaderFile -SampleByte $SampleByte
+            # 22 = HTTP error (56 in some versions with HTTP/2).
+            if (@(22, 56) -contains $result.ExitCode -and (Get-HttpStatus -HeaderFile $HeaderFile) -eq 401) {
+                $final = Get-FinalUrl -Url $Url -HeaderFile $HeaderFile
+                if ($final.GetLeftPart('Authority') -ne ([Uri]$Url).GetLeftPart('Authority')) {
+                    # Credentials must never be sent to a server other than the configured one.
+                    Stop-Install -Code 10021 -Message "$server redirects to $($final.GetLeftPart('Authority')), which asks for credentials. Use that address in the settings"
+                }
+                Request-ServerCredential -Server $server -Reason $(if ($credential) { 'the user name or password was rejected' } else { 'the server requires credentials' })
+                foreach ($file in @($SampleFile, $HeaderFile | Where-Object { $_ })) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+                continue
+            }
+            # 1 = redirect to http://. The rest are certificate and TLS errors. During the download they are retried like any other.
+            if ($RequireSecureConnection -and -not $ShowProgress -and @(1, 35, 51, 60, 77, 83, 90, 91) -contains $result.ExitCode) {
+                if ($result.ExitCode -eq 1) { Stop-Install -Code 10022 -Message "$server uses or redirects to an address without encryption (http://). Use the https:// address, or set RequireSecureConnection to false" }
+                $detail = @($result.Output | Where-Object { $_ -match 'curl:' }) -join ' '
+                Stop-Install -Code 10022 -Message ("no secure connection to $server. $detail. " +
+                    "Check that the root CA certificate is in ServerCertificatePath, that the certificate includes the name $server, and the clock of this computer ($(Get-Date -Format 'yyyy-MM-dd HH:mm')).")
+            }
+            return $result
+        }
+    } finally { if ($ownHeader) { Remove-Item -LiteralPath $ownHeader -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false } }
+}
+
+function Invoke-CurlOnce {
+    # Options go in a temporary file in RAM so the password does not appear on the command line or in the log.
+    param([string]$Url, [string[]]$Option, [Management.Automation.PSCredential]$Credential, [switch]$ShowProgress, [string]$SampleFile, [string]$HeaderFile, [long]$SampleByte)
     $quote = { param($text) '"{0}"' -f ($text -replace '\\', '\\' -replace '"', '\"') }
-    $lines = @("url = $(& $quote $Url)", 'insecure', 'location', 'fail', 'show-error', "connect-timeout = $(if ($SampleFile) { $ImageCheckTimeoutSec } else { $ConnectTimeoutSec })") + $Option
-    if ($script:Credential) {
+    $lines = @("url = $(& $quote $Url)", 'location', 'fail', 'show-error', "connect-timeout = $(if ($SampleFile) { $ImageCheckTimeoutSec } else { $ConnectTimeoutSec })") + @(Get-CurlSecurityOption) + $Option
+    if ($Credential) {
         $lines += 'anyauth'
-        $lines += "user = $(& $quote ('{0}:{1}' -f $script:Credential.UserName, $script:Credential.GetNetworkCredential().Password))"
+        $lines += "user = $(& $quote ('{0}:{1}' -f $Credential.UserName, $Credential.GetNetworkCredential().Password))"
     }
     $file = Join-Path $env:TEMP ('c-{0}.cfg' -f [Guid]::NewGuid().ToString('N'))
     try {
@@ -1191,6 +1421,7 @@ function Wait-CurlSample {
 function Test-SmbServer {
     # Port 445 with a time limit: Test-Path against a powered-off computer can block for much longer.
     param([string]$Path)
+    if ($SmbTransport -eq 'Quic') { return $true }   # UDP: it can only be checked by connecting
     if ($Path -notmatch '^\\\\([^\\]+)\\') { return $false }
     $client = New-Object Net.Sockets.TcpClient
     try {
@@ -1259,21 +1490,16 @@ function Get-UrlFolderImage {
             Stop-Install -Code 10008 -Message "could not list the folder (curl $($result.ExitCode)). The server must allow directory listing"
         }
         # Links are relative to the final address, in case of redirects.
-        $base = $folder.Uri
-        if (Test-Path -LiteralPath $header) {
-            foreach ($line in @(Get-Content -LiteralPath $header)) {
-                $next = $null
-                if ($line -match '^location:\s*(\S+)' -and [Uri]::TryCreate($base, $Matches[1], [ref]$next)) { $base = $next }
-            }
-        }
+        $base = Get-FinalUrl -Url $folder.Uri -HeaderFile $header
         # Credentials must never be sent to a server other than the configured one.
-        $allowedHost = if ($script:Credential) { $folder.Uri.Host } else { $base.Host }
+        $allowedHost = if (Get-ServerCredential -Server $folder.Uri.Host) { $folder.Uri.Host } else { $base.Host }
+        $allowedScheme = if ($RequireSecureConnection) { @('https') } else { @('http', 'https') }
         $seen = @{}
         foreach ($match in [regex]::Matches([IO.File]::ReadAllText($page), '(?i)\bhref\s*=\s*(?:"([^"]*)"|''([^'']*)''|([^\s>"'']+))')) {
             $link = $null
             $target = [Net.WebUtility]::HtmlDecode($match.Groups[1].Value + $match.Groups[2].Value + $match.Groups[3].Value)
             if (-not [Uri]::TryCreate($base, $target, [ref]$link)) { continue }
-            if (@('http', 'https') -notcontains $link.Scheme -or $link.Host -ne $allowedHost) { continue }
+            if ($allowedScheme -notcontains $link.Scheme -or $link.Host -ne $allowedHost) { continue }
             $name = [Uri]::UnescapeDataString($link.Segments[-1]) -replace '[\x00-\x1F\x7F]', ''
             if ($name -notmatch '\.(wim|esd)$' -or $seen.ContainsKey($link.AbsoluteUri)) { continue }
             $seen[$link.AbsoluteUri] = $true
@@ -1321,12 +1547,12 @@ function Resolve-UrlImage {
     # Image behind a URL: Name, Location, and Size. ImageCheckTimeoutSec covers all the requests together.
     param([string]$Url, [string]$Preferred = '')
     $limit = $ImageCheckTimeoutSec
-    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $watch = $script:CheckWatch = [Diagnostics.Stopwatch]::StartNew()
     $isFolder = Test-UrlFolder -Url $Url
     if (-not $isFolder -or -not ([Uri]$Url).AbsolutePath.EndsWith('/')) {
         # A path without an extension can also be a direct download link, so it is tried as a file first.
         try { return New-Object psobject -Property @{ Name = [Uri]::UnescapeDataString(([Uri]$Url).Segments[-1]); Location = $Url; Size = (Test-UrlImage -Url $Url) } }
-        catch { if (-not $isFolder -or $watch.Elapsed.TotalSeconds -ge $limit - 1) { throw } }
+        catch { if (-not $isFolder -or @(10021, 10022) -contains $script:ExitCode -or $watch.Elapsed.TotalSeconds -ge $limit - 1) { throw } }
         $script:ExitCode = 0
         $ImageCheckTimeoutSec = [Math]::Max(1, [int][Math]::Floor($limit - $watch.Elapsed.TotalSeconds))
     }
@@ -1338,15 +1564,134 @@ function Resolve-UrlImage {
     $selected
 }
 
+function Get-NetworkApi {
+    # Windows functions to connect to a share. Defined without Add-Type, so WinPE does not need the C# compiler.
+    if (-not $script:NetworkApi) {
+        $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object Reflection.AssemblyName('WinInstallNetwork')), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $type = $assembly.DefineDynamicModule('WinInstallNetwork').DefineType('WinInstallNetwork', [Reflection.TypeAttributes]'Public, Class')
+        $signatures = @{
+            WNetAddConnection2W    = [Type[]]@([IntPtr], [IntPtr], [IntPtr], [int])   # Resource, password, user, flags
+            WNetCancelConnection2W = [Type[]]@([IntPtr], [int], [int])                # Name, flags, force
+        }
+        foreach ($name in $signatures.Keys) {
+            $method = $type.DefinePInvokeMethod($name, 'mpr.dll', [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
+                [int], $signatures[$name], [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+            $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+        }
+        $script:NetworkApi = $type.CreateType()
+    }
+    $script:NetworkApi
+}
+
+function Enable-SmbEncryption {
+    # Hardened UNC path: Windows refuses any connection to this server that is not signed and encrypted.
+    param([string]$Server)
+    [Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths', "\\$Server\*",
+        'RequireMutualAuthentication=0, RequireIntegrity=1, RequirePrivacy=1')
+}
+
+function Connect-SmbShare {
+    # Returns the Windows error code (0 = connected). The password never becomes text.
+    param([string]$Root, [Management.Automation.PSCredential]$Credential)
+    $marshal = [Runtime.InteropServices.Marshal]
+    $user = $password = [IntPtr]::Zero
+    $remote = $marshal::StringToHGlobalUni($Root)
+    $resource = $marshal::AllocHGlobal(16 + 4 * [IntPtr]::Size)   # NETRESOURCE: four numbers and four pointers
+    try {
+        for ($i = 0; $i -lt 16 + 4 * [IntPtr]::Size; $i++) { $marshal::WriteByte($resource, $i, 0) }
+        $marshal::WriteInt32($resource, 4, 1)                                 # dwType = RESOURCETYPE_DISK
+        $marshal::WriteIntPtr($resource, 16 + [IntPtr]::Size, $remote)        # lpRemoteName
+        if ($Credential) {
+            $user = $marshal::StringToHGlobalUni($Credential.UserName)
+            $password = $marshal::SecureStringToGlobalAllocUnicode($Credential.Password)
+        }
+        $flags = if ($RequireSecureConnection) { 0x4000 -bor 0x8000 } else { 0 }   # CONNECT_REQUIRE_INTEGRITY and CONNECT_REQUIRE_PRIVACY
+        (Get-NetworkApi)::WNetAddConnection2W($resource, $password, $user, $flags)
+    } finally {
+        $marshal::FreeHGlobal($resource)
+        $marshal::FreeHGlobal($remote)
+        if ($user -ne [IntPtr]::Zero) { $marshal::FreeHGlobal($user) }
+        if ($password -ne [IntPtr]::Zero) { $marshal::ZeroFreeGlobalAllocUnicode($password) }
+    }
+}
+
+function Connect-QuicShare {
+    # SMB over QUIC is only available through "net use". Returns the Windows error code (0 = connected).
+    param([string]$Root, [Management.Automation.PSCredential]$Credential)
+    $quote = { param($text) '"{0}"' -f ($text -replace '(\\+)$', '$1$1') }
+    $arguments = 'use {0}' -f (& $quote $Root)
+    if ($Credential) {
+        $secret = $Credential.GetNetworkCredential().Password
+        if ($secret -match '^/|"') { Stop-Install -Code 10002 -Message 'With SmbTransport Quic, the password cannot start with / or contain quotation marks' }
+        $arguments += ' {0} {1}' -f (& $quote $secret), (& $quote "/user:$($Credential.UserName)")
+    }
+    Write-InstallLog -Level DEBUG -Message "> net use $Root /transport:quic"   # Without the password
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = 'net.exe'
+    $start.Arguments = "$arguments /transport:quic /persistent:no"
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $process.StandardInput.Close()   # So "net use" does not ask for the user name itself
+    $output = $process.StandardOutput.ReadToEndAsync(); $errorText = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($ConnectTimeoutSec * 1000)) { try { $process.Kill() } catch { Write-InstallLog -Level DEBUG -Message 'net had already exited.' }; return 1460 }
+    if ($process.ExitCode -eq 0) { return 0 }
+    $text = "$($errorText.Result) $($output.Result)" -replace '\s+', ' '
+    Write-InstallLog -Level DEBUG -Message "    $text"
+    if ($text -match '\b(\d{1,5})\b') { [int]$Matches[1] } else { 1 }
+}
+
+function Disconnect-ImageShare {
+    # Windows keeps one session per server. It must be closed before trying another account.
+    param([string[]]$Name)
+    foreach ($item in $Name) {
+        $text = [Runtime.InteropServices.Marshal]::StringToHGlobalUni($item)
+        try { $code = (Get-NetworkApi)::WNetCancelConnection2W($text, 0, 1); Write-InstallLog -Level DEBUG -Message "Disconnect ${item}: $code" }
+        catch { Write-InstallLog -Level DEBUG -Message "Disconnect ${item}: $($_.Exception.Message)" }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($text) }
+    }
+    $script:SmbShare = @($script:SmbShare | Where-Object { $Name -notcontains $_ })
+}
+
 function Connect-ImageShare {
-    # Authenticates to the SMB share. Without credentials, direct access is attempted. Images and signatures can be on different shares.
+    # Connects to the SMB share. If the server asks for credentials or rejects them, requests them and tries again.
+    # Images and signatures can be on different shares. AccessDenied: connected, but the account cannot read the file.
+    param([string]$Path, [switch]$AccessDenied)
+    if ($Path -notmatch '^\\\\([^\\]+)\\[^\\]+') { Stop-Install -Code 10002 -Message "Invalid SMB path: $Path" }
+    $root = $Matches[0]; $server = $Matches[1]
+    if ($AccessDenied) {
+        Request-ServerCredential -Server $server -Reason "the account cannot read $Path"
+        Disconnect-ImageShare -Name $root, "\\$server\IPC$"
+    } elseif ($script:SmbShare -contains $root) { return }
+    if ($RequireSecureConnection -and $SmbTransport -eq 'Tcp') { Enable-SmbEncryption -Server $server }
+    while ($true) {
+        $credential = Get-ServerCredential -Server $server
+        $code = [int]$(if ($SmbTransport -eq 'Quic') { Connect-QuicShare -Root $root -Credential $credential } else { Connect-SmbShare -Root $root -Credential $credential })
+        if ($code -eq 0) {
+            $script:SmbShare += $root
+            Write-InstallLog -Level DEBUG -Message "Connected to $root (transport $SmbTransport, secure $RequireSecureConnection)"
+            return
+        }
+        $detail = "error ${code}: $((New-Object ComponentModel.Win32Exception($code)).Message)"
+        # Server or share not found, or no network.
+        if (@(2, 3, 51, 53, 54, 55, 59, 64, 67, 121, 1203, 1214, 1231, 1232, 1460) -contains $code) { Stop-Install -Code 10008 -Message "could not connect to $root ($detail)" }
+        if ($code -eq 1219) { Stop-Install -Code 10008 -Message "could not connect to ${root}: Windows accepts only one account per server. Use one that can read every share of $server" }
+        # Without an account, servers reject the connection with many different codes. With one, only these mean that it is not valid.
+        $rejected = @(5, 65, 86, 1244, 1272, 1311, 1312, 1326, 1327, 1328, 1329, 1330, 1331, 1385, 1793, 1907, 1909, 2202) -contains $code
+        if ($credential -and -not $rejected) {
+            if ($RequireSecureConnection) { Stop-Install -Code 10022 -Message "no secure connection to $root ($detail). The server must support $(if ($SmbTransport -eq 'Quic') { 'SMB over QUIC, with a certificate that WinPE trusts' } else { 'SMB 3 encryption' })" }
+            Stop-Install -Code 10008 -Message "could not connect to $root ($detail)"
+        }
+        $reason = if ($credential) { "the account was rejected ($detail)" } else { "the server requires credentials ($detail)" }
+        Request-ServerCredential -Server $server -Reason $reason
+        Disconnect-ImageShare -Name "\\$server\IPC$"
+    }
+}
+
+function Test-SmbDenied {
+    # $true only if the path exists but the account cannot read it.
     param([string]$Path)
-    if (-not $script:Credential) { return }
-    if ($Path -notmatch '^\\\\[^\\]+\\[^\\]+') { Stop-Install -Code 10002 -Message "Invalid SMB path: $Path" }
-    $root = $Matches[0]
-    $drives = @(Get-PSDrive -Name 'WinInstallSmb*' -ErrorAction SilentlyContinue)
-    if (@($drives | Where-Object { [string]$_.Root -eq $root }).Count -gt 0) { return }
-    New-PSDrive -Name "WinInstallSmb$($drives.Count)" -PSProvider FileSystem -Root $root -Credential $script:Credential -Scope Script -WhatIf:$false -Confirm:$false | Out-Null
+    try { [void][IO.File]::GetAttributes($Path); $false } catch [UnauthorizedAccessException] { $true } catch { $false }
 }
 
 function Save-SmbImage {
@@ -1414,6 +1759,7 @@ function Get-SignatureText {
     if ($location -match '^\\\\') {
         if (-not (Test-SmbServer -Path $location)) { throw "the signature server does not respond within $ImageCheckTimeoutSec s" }
         Connect-ImageShare -Path $location
+        while (Test-SmbDenied -Path $location) { Connect-ImageShare -Path $location -AccessDenied }
         $candidates = @($location)
     } else {
         $letters = @((Get-InstallMedia -ScriptDirectory $PSScriptRoot).Letter)
@@ -1462,6 +1808,7 @@ function Resolve-SmbImage {
     param([string]$Path, [string]$Preferred = '')
     if (-not (Test-SmbServer -Path $Path)) { Stop-Install -Code 10008 -Message "the server does not respond within $ImageCheckTimeoutSec s" }
     Connect-ImageShare -Path $Path
+    while (Test-SmbDenied -Path $Path) { Connect-ImageShare -Path $Path -AccessDenied }
     if (Test-Path -LiteralPath $Path -PathType Container) { return Select-ImageFile -File @(Get-DirectoryImage -Path $Path) -Origin $Path -Preferred $Preferred }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Stop-Install -Code 10008 -Message 'it does not exist or access is denied' }
     New-Object psobject -Property @{ Name = $Path.Substring($Path.LastIndexOf('\') + 1); Location = $Path; Size = [long](Get-Item -LiteralPath $Path).Length }
@@ -1520,7 +1867,7 @@ function Resolve-ImageSource {
         }
     }
     if ($sources.Count -eq 0) {
-        $code = if (@(10009, 10010, 10020) -contains $failure) { $failure } else { 10008 }
+        $code = if (@(10009, 10010, 10020, 10021, 10022) -contains $failure) { $failure } else { 10008 }
         Stop-Install -Code $code -Message 'There is no usable image. No disk was modified.'
     }
     $script:ExitCode = 0
@@ -2098,6 +2445,7 @@ try {
         # The editions in a URL image are known only after downloading it, when the disk is already prepared.
         Stop-Install -Code 10002 -Message 'In unattended mode with ImageUrl, ImageIndex or ImageName is required.'
     }
+    Assert-SecureSetting -Source $active
     if ($ObfuscatedCredential) { $script:Credential = ConvertFrom-ObfuscatedCredential -Text $ObfuscatedCredential -Key $ObfuscationKey }
     $ProgressPreference = 'SilentlyContinue'
     if ($SignatureMode -ne 'Off') {
@@ -2109,6 +2457,9 @@ try {
     $media = Get-InstallMedia -ScriptDirectory $PSScriptRoot
     Write-InstallLog -Level DEBUG -Message "Script in $PSScriptRoot. WINPE_MEDIA=$($env:WINPE_MEDIA). Media: identified=$($media.Identified); drives=$($media.Letter -join ','); disks=$($media.DiskNumber -join ',')"
     if (-not $media.Identified) { Write-InstallLog -Level WARN -Message 'Installation media not found. Continuing: the image can come from a URL or SMB. No disk that could be the media will be used.' }
+    $certificates = @(Import-ServerCertificate -ScriptDirectory $PSScriptRoot -MediaLetter $media.Letter)
+    if ($active -contains 'Url') { Assert-CurlVersion }
+    if ($active -contains 'Smb' -and $SmbTransport -eq 'Quic') { Add-TrustedCertificate -Certificate $certificates }
     $firmware = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType -ErrorAction SilentlyContinue
     if (-not $firmware -or [int]$firmware.PEFirmwareType -ne 2) { Stop-Install -Code 10001 -Message 'WinPE did not boot in UEFI mode. Disable legacy boot (CSM) and boot again.' }
     $inventory = @(Get-DiskInventory -Media $media)
@@ -2181,7 +2532,8 @@ try {
     if ($workDirectory -and [IO.Directory]::Exists($workDirectory)) {
         try { [IO.Directory]::Delete($workDirectory, $true) } catch { Write-InstallLog -Level WARN -Message "Could not delete $workDirectory" }
     }
-    Get-PSDrive -Name 'WinInstallSmb*' -ErrorAction SilentlyContinue | Remove-PSDrive -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
+    if ($script:SmbShare.Count -gt 0) { Disconnect-ImageShare -Name $script:SmbShare }
+    if ($script:CertificateFile) { Remove-Item -LiteralPath $script:CertificateFile -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
     if (-not $NewCredential -and -not $relocated) {   # After relocation, the copy saves the logs
         if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot 'logs' }
         Save-InstallLog -MediaDirectory $LogPath -WindowsLetter $finishedLetter
