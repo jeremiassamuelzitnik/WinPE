@@ -32,7 +32,7 @@
 
     Requirements: Windows 10/11 or Server x64, elevated PowerShell 5.1 or 7, Windows ADK + WinPE add-on
                   (or -InstallAdk), outbound HTTPS/HTTP access to Microsoft, Dell, and Intel.
-    Version     : 1.4.0 (2026-12-25)
+    Version     : 1.0.0 (2026-12-26)
     Author      : <fill in>
 
     Exit codes:

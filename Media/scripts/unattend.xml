@@ -9,8 +9,11 @@
     stopped. Network adapters are never disabled. Everything is restored automatically when OOBE ends.
   - If anything stays blocked, remove the rule manually as administrator with:
       netsh advfirewall firewall delete rule name=Win-Install-Block
+  - ComputerName: Win-Install.ps1 writes the chosen name in the copy that it installs. The * means a random name.
+  - Joins the domain only if Win-Install.ps1 left the account for it, encrypted, in %SystemRoot%\Win-Install. No account is ever
+    written in this file. DomainScript does it when OOBE has ended, deletes the account, and restarts.
   The editable values (name, keyboard, region, and time zone) are at the top of AdminScript, below.
-  Log on the device: %SystemRoot%\Panther\Win-Install-Admin.log
+  Logs on the device: %SystemRoot%\Panther\Win-Install-Admin.log and Win-Install-Domain.log
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="specialize">
@@ -63,6 +66,7 @@ $ScriptFile = "$env:SystemRoot\Setup\Scripts\Win-Install-Admin.ps1"
 $AnswerFile = "$env:SystemRoot\Panther\Unattend\Unattend.xml"
 $TaskName   = 'Win-Install-Admin'
 $RuleName   = 'Win-Install-Block'            # Temporary firewall rule
+$DomainFolder = "$env:SystemRoot\Win-Install"  # Account to join the domain, if any. Written by Win-Install.ps1
 $StateKey   = 'HKLM:\SOFTWARE\Win-Install'   # Exists while anything is left to restore; survives restarts
 $ServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 
@@ -273,22 +277,34 @@ function Set-QuietFirstLogon {
     & reg.exe unload 'HKU\WinInstallDefault' 2>&1 | Out-Null
 }
 
-function Register-FinalCheck {
-    # One-time task: restores internet access and re-enables the account if OOBE disabled it again.
+function Register-SetupTask([string]$Name, [string]$Element, [string]$File, [string]$FileStage) {
+    # Saves a script of this answer file and runs it as SYSTEM, now and at each startup, until it removes its own task.
     # Also runs at sign-in, because 'AtStartup' does not always fire when Windows Fast Startup is on.
     $xml = New-Object Xml.XmlDocument
     $xml.Load("$env:SystemRoot\Panther\unattend.xml")
-    [void][IO.Directory]::CreateDirectory((Split-Path -Path $ScriptFile -Parent))
-    [IO.File]::WriteAllText($ScriptFile, $xml.GetElementsByTagName('AdminScript').Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
+    [void][IO.Directory]::CreateDirectory((Split-Path -Path $File -Parent))
+    [IO.File]::WriteAllText($File, $xml.GetElementsByTagName($Element).Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
     $task = @{
-        TaskName  = $TaskName
-        Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptFile`" -Stage Final"
+        TaskName  = $Name
+        Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$File`" -Stage $FileStage"
         Trigger   = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
         Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
         Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours 3)
     }
     Register-ScheduledTask @task -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName   # In case there is no restart between this phase and OOBE
+    Start-ScheduledTask -TaskName $Name   # In case there is no restart between this phase and OOBE
+}
+
+function Register-FinalCheck {
+    # One-time task: restores internet access and re-enables the account if OOBE disabled it again.
+    Register-SetupTask -Name $TaskName -Element 'AdminScript' -File $ScriptFile -FileStage 'Final'
+}
+
+function Register-DomainJoin {
+    # Only if Win-Install.ps1 left an account. The script goes in the same folder, which only SYSTEM and administrators can open.
+    if (-not (Test-Path -LiteralPath "$DomainFolder\domain.dat")) { return }
+    Register-SetupTask -Name 'Win-Install-Domain' -Element 'DomainScript' -File "$DomainFolder\Win-Install-Domain.ps1" -FileStage 'Join'
+    Write-AdminLog 'Domain join prepared. Log: Win-Install-Domain.log'
 }
 
 function Test-SetupRunning {
@@ -328,6 +344,7 @@ function Invoke-Step([string]$Name, [scriptblock]$Action) {
 
 function Invoke-Specialize {
     Invoke-Step 'final check' { Register-FinalCheck }
+    Invoke-Step 'domain join' { Register-DomainJoin }
     Invoke-Step 'first sign-in' { Set-QuietFirstLogon }
     # Blocks only if the task that undoes the block was registered.
     if ($BlockUpdates -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
@@ -375,5 +392,169 @@ function Invoke-Final {
 
 switch ($Stage) { 'Specialize' { Invoke-Specialize } 'Final' { Invoke-Final } }
 ]]></AdminScript>
+    <DomainScript><![CDATA[
+# Joins the domain after the first boot, with the account that the technician typed. Runs as SYSTEM from a scheduled task.
+# Tries until there is a domain controller. When it finishes, with or without success, the account is deleted from the disk.
+param([ValidateSet('Join', 'LoadOnly')] [string]$Stage = 'Join')
+
+# --- Editable values ---
+$RetrySeconds    = 30    # Time between attempts
+$WaitMinutes     = 120   # Time trying in each startup or sign-in. After that, it tries again in the next one
+$RestartDelaySec = 60    # Notice before restarting, once the computer has joined
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Folder    = "$env:SystemRoot\Win-Install"
+$LogFile   = "$env:SystemRoot\Panther\Win-Install-Domain.log"
+$TaskName  = 'Win-Install-Domain'
+$FirstTask = 'Win-Install-Admin'   # Restores the network and prepares the local account. The join waits for it
+$FirstTaskMinutes = 45
+
+function Write-DomainLog([string]$Message) {
+    Add-Content -LiteralPath $LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message) -Encoding UTF8
+}
+
+#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript of unattend.xml)
+function Get-ComputerBinding {
+    # Firmware identifiers, the same in WinPE and in Windows. What is protected on one computer cannot be read on another.
+    $product = Get-CimInstance -ClassName Win32_ComputerSystemProduct
+    ('{0}|{1}' -f $product.UUID, $product.IdentifyingNumber).ToUpperInvariant() -replace '\s', ''
+}
+
+function Get-DerivedKey {
+    param([byte[]]$Key, [string]$Purpose)
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+    try { , $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$Purpose|$(Get-ComputerBinding)")) } finally { $hmac.Dispose() }
+}
+
+function Read-ProtectedFile {
+    # Reverses Write-ProtectedFile. Fails if a file is missing, was changed, or belongs to another computer.
+    param([string]$Directory, [string]$Name)
+    $key = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.key"))
+    $data = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.dat"))
+    if ($key.Length -ne 32 -or $data.Length -lt 64) { throw 'the file is damaged' }
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, (Get-DerivedKey -Key $key -Purpose 'verify'))
+    try { $hash = $hmac.ComputeHash($data, 0, $data.Length - 32) } finally { $hmac.Dispose() }
+    if ([Convert]::ToBase64String($hash) -cne [Convert]::ToBase64String($data, $data.Length - 32, 32)) { throw 'the file was changed or belongs to another computer' }
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = Get-DerivedKey -Key $key -Purpose 'encrypt'
+        $aes.IV = [byte[]]$data[0..15]
+        $decryptor = $aes.CreateDecryptor()
+        [Text.Encoding]::UTF8.GetString($decryptor.TransformFinalBlock($data, 16, $data.Length - 48))
+    } finally { $aes.Dispose() }
+}
+
+function Remove-ProtectedFile {
+    # Overwrites and deletes the key first: without it, the data is useless even if it could be recovered.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Directory, [string]$Name)
+    foreach ($file in (Join-Path $Directory "$Name.key"), (Join-Path $Directory "$Name.dat")) {
+        if (-not [IO.File]::Exists($file)) { continue }
+        $noise = New-Object byte[] ([int](New-Object IO.FileInfo($file)).Length)
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $random.GetBytes($noise) } finally { $random.Dispose() }
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+        try { $stream.Write($noise, 0, $noise.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Delete($file)
+    }
+}
+#endregion
+
+function Get-JoinState {
+    # Name of the domain if the computer already belongs to one. Empty if it does not.
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem
+    if ($system.PartOfDomain) { [string]$system.Domain } else { '' }
+}
+
+function Test-NamePending {
+    # $true if the new name is saved but Windows has not restarted since.
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName'
+    (Get-ItemProperty -Path "$key\ActiveComputerName").ComputerName -ne (Get-ItemProperty -Path "$key\ComputerName").ComputerName
+}
+
+function Invoke-NetJoin([psobject]$Join, [string]$Target, [string]$OU, [int]$Option) {
+    # Windows error code of the join. 0 = success. Codes do not depend on the display language.
+    if (-not ('WinInstall.Domain' -as [type])) {
+        Add-Type -Namespace WinInstall -Name Domain -MemberDefinition @"
+[DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+public static extern int NetJoinDomain(string server, string domain, string accountOU, string account, string password, int options);
+"@
+    }
+    $none = [NullString]::Value
+    $unit = if ($OU) { $OU } else { $none }
+    [WinInstall.Domain]::NetJoinDomain($none, $Target, $unit, $Join.User, $Join.Password, $Option)
+}
+
+function Join-Domain([psobject]$Join) {
+    # 1 = join a domain, 2 = create the computer account, 0x400 = use the new name if Windows has not restarted yet.
+    $target = if ($Join.Controller) { "$($Join.Domain)\$($Join.Controller)" } else { $Join.Domain }
+    $option = if (Test-NamePending) { 0x400 } else { 0 }
+    $code = Invoke-NetJoin -Join $Join -Target $target -OU $Join.OU -Option ($option -bor 3)
+    # 2224 = the account already exists somewhere else: it is used where it is.
+    if ($code -eq 2224) { $code = Invoke-NetJoin -Join $Join -Target $target -OU '' -Option ($option -bor 1) }
+    $code
+}
+
+function Get-FailureReason([int]$Code) {
+    # Explanation of the errors that waiting does not fix. Empty = worth trying again.
+    switch ($Code) {
+        { @(86, 1326, 1327, 1328, 1329, 1330, 1331, 1793, 1907, 1909, 2202) -contains $_ } { 'the domain rejected the account' }
+        5 { 'the account does not have permission to join computers, or to reuse the existing computer account' }
+        2 { 'the organizational unit (DomainOU) does not exist' }
+        { @(50, 2697) -contains $_ } { 'this edition of Windows cannot join a domain' }
+        { @(87, 1212) -contains $_ } { 'the name of the domain or of the organizational unit is not valid' }
+        2732 { 'the domain already has an account with this name, created by someone else. Delete it, or allow its owner by policy (KB5020276)' }
+        8557 { 'the account reached the maximum number of computers it can join' }
+        default { '' }
+    }
+}
+
+function Show-Notice([string]$Text) {
+    try { & "$env:SystemRoot\System32\msg.exe" * /time:0 $Text 2>&1 | Out-Null } catch { Write-DomainLog 'The notice could not be shown.' }
+}
+
+function Restart-Device { & "$env:SystemRoot\System32\shutdown.exe" /r /t $RestartDelaySec /c 'This computer joined the domain. It will restart to finish.' | Out-Null }
+
+function Complete-Join([string]$Failure) {
+    # The account never stays on the disk once there is nothing left to try.
+    try { Remove-ProtectedFile -Directory $Folder -Name 'domain' } catch { Write-DomainLog "ERROR deleting the account: $($_.Exception.Message)" }
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    if (-not $Failure) { return }
+    Write-DomainLog "ERROR: the computer did not join the domain: $Failure. The account was deleted. Join by hand."
+    Show-Notice "Win-Install: this computer did not join the domain: $Failure. Join it by hand. Log: $LogFile"
+}
+
+function Invoke-Join {
+    $current = Get-JoinState
+    if ($current) { Write-DomainLog "The computer already belongs to $current."; Complete-Join ''; return }
+    try { $join = Read-ProtectedFile -Directory $Folder -Name 'domain' | ConvertFrom-Json }
+    catch { Complete-Join "the data of the join cannot be read ($($_.Exception.Message))"; return }
+    $created = [datetime]::ParseExact([string]$join.Created, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    if ($join.ComputerName -and $env:COMPUTERNAME -ne $join.ComputerName) { Write-DomainLog "WARNING: the name is $($env:COMPUTERNAME) and not $($join.ComputerName). It will join with the current one." }
+
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $last = -1
+    while ($watch.Elapsed.TotalMinutes -lt $WaitMinutes) {
+        # Until that task ends, the network can be blocked on purpose and Windows can restart.
+        if ($watch.Elapsed.TotalMinutes -lt $FirstTaskMinutes -and (Get-ScheduledTask -TaskName $FirstTask -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 5; continue }
+        if ([Math]::Abs(((Get-Date) - $created).TotalHours) -gt [int]$join.RetryHours) { Complete-Join "no domain controller answered in $($join.RetryHours) hours (last error: $last)"; return }
+        $code = Join-Domain $join
+        if (@(0, 2691) -contains $code) {   # 2691 = already joined
+            Write-DomainLog "The computer joined $($join.Domain). Restarting in $RestartDelaySec seconds."
+            Complete-Join ''
+            Restart-Device
+            return
+        }
+        $reason = Get-FailureReason $code
+        if ($reason) { Complete-Join "$reason (error $code)"; return }
+        if ($code -ne $last) { Write-DomainLog "$($join.Domain) cannot be reached or did not answer (error $code). Trying again every $RetrySeconds seconds. If the computer uses Wi-Fi, connect it."; $last = $code }
+        Start-Sleep -Seconds $RetrySeconds
+    }
+    Write-DomainLog 'It will try again at the next startup or sign-in.'
+}
+
+if ($Stage -eq 'Join') { try { Invoke-Join } catch { Write-DomainLog "ERROR: $($_.Exception.Message)" } }
+]]></DomainScript>
   </Extensions>
-</unattend>
+</unattend>

@@ -445,6 +445,13 @@ Describe 'AdminScript in unattend.xml' {
         $static.Load((Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'))
         $static.GetElementsByTagName('AdministratorPassword').Count | Should -Be 0
     }
+    It 'registers the domain join only if there is an account for it (<Present>)' -TestCases @(@{ Present = $true }, @{ Present = $false }) {
+        param($Present)
+        Mock Test-Path { $Present } -ParameterFilter { $LiteralPath -like '*domain.dat' }
+        Mock Register-SetupTask { }
+        Register-DomainJoin
+        Assert-MockCalled Register-SetupTask -Times ([int]$Present) -Exactly -Scope It -ParameterFilter { $Name -eq 'Win-Install-Domain' -and $Element -eq 'DomainScript' -and $FileStage -eq 'Join' }
+    }
     It 'final check: <Case>' -TestCases @(
         @{ Case = 'all good, does not restart'; Changed = $false; Blank = $true; Session = $true; Restart = 0 }
         @{ Case = 'account disabled by OOBE, restarts once'; Changed = $true; Blank = $true; Session = $false; Restart = 1 }
@@ -905,7 +912,7 @@ Describe 'Network' {
     }
     It 'DiskMode <DiskMode>: Wi-Fi mode <Expected>' -TestCases @(@{ DiskMode = 'Menu'; Expected = 'Prompt' }, @{ DiskMode = 'Format'; Expected = 'ProfileOnly' }) {
         param($DiskMode, $Expected)
-        $WifiMode = 'Prompt'; $script:Mode = ''
+        $WifiMode = 'Prompt'; $script:Mode = ''; $script:NetworkTried = $false
         Mock Get-UnattendCandidate { 'x' }
         Mock Initialize-Network { $script:Mode = $WifiMode }
         Connect-InstallNetwork -Media (New-Object psobject -Property @{ Letter = @('E') })
@@ -917,5 +924,568 @@ Describe 'Network' {
         if (Test-Path -LiteralPath $other) {
             [regex]::Match([IO.File]::ReadAllText($other), $pattern).Value | Should -BeExactly ([regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')), $pattern).Value)
         }
+    }
+}
+
+Describe 'Computer name' {
+    BeforeAll {
+        foreach ($name in 'Get-CimInstance') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($ClassName, $Filter) } } }
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        if (-not $env:SystemRoot) { $env:SystemRoot = $env:TEMP }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+        $script:Screen = New-Object Collections.ArrayList
+        Mock Write-InstallLog { }
+        Mock Write-Host { [void]$script:Screen.Add([string]$Object) }
+    }
+    BeforeEach {
+        # In Pester 4, a mock made in a test also applies to the following ones.
+        Mock Get-CimInstance { New-Object psobject -Property @{ SerialNumber = 'PF3ABCDE'; Manufacturer = 'LENOVO'; Model = '21AH'; UUID = 'u'; IdentifyingNumber = 'i' } }
+        $script:Screen.Clear()
+    }
+
+    It "'<Template>' with serial number '<Serial>' -> '<Expected>'" -TestCases @(
+        @{ Template = '%SERIAL%'; Serial = 'PF3ABCDE'; Expected = 'PF3ABCDE' }
+        @{ Template = 'PC-%SERIAL%'; Serial = 'PF3ABCDE'; Expected = 'PC-PF3ABCDE' }
+        @{ Template = 'PC-%SERIAL%'; Serial = '1234-5678-9012-3456-7890'; Expected = 'PC-012-3456-7890' }
+        @{ Template = 'LAB-%SERIAL%-X'; Serial = 'ABCDEFGHIJKLMNOP'; Expected = 'LAB-HIJKLMNOP-X' }
+        @{ Template = '%SERIAL%'; Serial = '12345678'; Expected = '' }
+        @{ Template = '%SERIAL%'; Serial = ''; Expected = '' }
+        @{ Template = 'RECEPTION'; Serial = ''; Expected = 'RECEPTION' }
+        @{ Template = 'NAME-THAT-IS-TOO-LONG'; Serial = 'A'; Expected = '' }) {
+        param($Template, $Serial, $Expected)
+        $name = ConvertTo-ComputerName -Template $Template -Serial $Serial
+        if ($Template -eq 'PC-%SERIAL%' -and $Serial.Length -gt 12) { $Expected = 'PC-' + '1234-5678-9012-3456-7890'.Substring(12) }
+        $name | Should -BeExactly $Expected
+        $name.Length | Should -BeLessOrEqual 15
+    }
+    It 'filler serial number <Serial> counts as none' -TestCases @(@{ Serial = 'To be filled by O.E.M.' }, @{ Serial = 'Default string' }, @{ Serial = '00000000' }, @{ Serial = ' ' }) {
+        param($Serial)
+        Mock Get-CimInstance { New-Object psobject -Property @{ SerialNumber = $Serial; Manufacturer = 'M'; Model = 'X' } }
+        (Get-ComputerIdentity).Serial | Should -Be ''
+    }
+    It 'the prompt shows the serial number, and Enter accepts the suggested name' {
+        Mock Read-Host { '' }
+        $DiskMode = 'Menu'; $ComputerName = ''; $ComputerNameMode = 'Auto'
+        Resolve-ComputerName -AnswerFile 'u.xml' | Should -Be 'PF3ABCDE'
+        ($script:Screen -join "`n") | Should -Match 'Serial number: PF3ABCDE'
+    }
+    It 'the prompt repeats until the name is valid; * is a random name' {
+        $script:Answers = New-Object Collections.Queue (, @('my pc', '-BAD', '123', 'office-7'))
+        Mock Read-Host { $script:Answers.Dequeue() }
+        $identity = New-Object psobject -Property @{ Serial = 'S'; Model = 'M' }
+        Read-ComputerName -Identity $identity -Suggested 'S1' | Should -BeExactly 'OFFICE-7'
+        Mock Read-Host { '*' }
+        Read-ComputerName -Identity $identity -Suggested 'S1' | Should -Be ''
+    }
+    It 'suggests a prefix when the serial number has only digits' {
+        Mock Get-CimInstance { New-Object psobject -Property @{ SerialNumber = '12349876'; Manufacturer = 'M'; Model = 'X' } }
+        Mock Read-Host { '' }
+        $DiskMode = 'Menu'; $ComputerName = ''; $ComputerNameMode = 'Auto'
+        Resolve-ComputerName -AnswerFile 'u.xml' | Should -Be 'PC-12349876'
+    }
+    It 'unattended: never asks, unless the mode is Prompt' {
+        Mock Read-Host { 'TYPED' }
+        $DiskMode = 'Format'; $ComputerName = 'PC-%SERIAL%'; $ComputerNameMode = 'Auto'
+        Resolve-ComputerName -AnswerFile 'u.xml' | Should -Be 'PC-PF3ABCDE'
+        $ComputerName = ''
+        Resolve-ComputerName -AnswerFile 'u.xml' | Should -Be ''
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+        $ComputerNameMode = 'Prompt'
+        Resolve-ComputerName -AnswerFile 'u.xml' | Should -Be 'TYPED'
+    }
+    It 'stops if the name cannot be applied or is not valid' {
+        $DiskMode = 'Format'; $ComputerName = 'PC'; $ComputerNameMode = 'Auto'
+        Get-FailureCode { Resolve-ComputerName -AnswerFile '' } | Should -Be 10002
+        Mock Get-CimInstance { New-Object psobject -Property @{ SerialNumber = 'None'; Manufacturer = 'M'; Model = 'X' } }
+        $ComputerName = '%SERIAL%'
+        Get-FailureCode { Resolve-ComputerName -AnswerFile 'u.xml' } | Should -Be 10002
+    }
+    It 'writes the name in the answer file without changing the scripts' {
+        $original = Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'
+        $file = Join-Path $TestDrive 'name.xml'
+        [IO.File]::WriteAllText($file, [IO.File]::ReadAllText($original))
+        Set-UnattendComputerName -Path $file -Name 'PC-01'
+        $before = New-Object Xml.XmlDocument; $before.Load($original)
+        $after = New-Object Xml.XmlDocument; $after.Load($file)
+        $after.GetElementsByTagName('ComputerName').Count | Should -Be 1
+        $after.GetElementsByTagName('ComputerName').Item(0).InnerText | Should -Be 'PC-01'
+        foreach ($name in 'AdminScript', 'DomainScript') { $after.GetElementsByTagName($name).Item(0).InnerText | Should -BeExactly $before.GetElementsByTagName($name).Item(0).InnerText }
+        Get-FailureCode { Assert-UnattendFile -Path $file } | Should -Be 'no error'
+    }
+    It 'adds what is missing in another answer file' {
+        $file = Join-Path $TestDrive 'other.xml'
+        [IO.File]::WriteAllText($file, '<unattend xmlns="urn:schemas-microsoft-com:unattend"><settings pass="oobeSystem"/></unattend>')
+        Set-UnattendComputerName -Path $file -Name 'PC-02'
+        $names = New-Object Xml.XmlNamespaceManager((New-Object Xml.NameTable)); $names.AddNamespace('u', 'urn:schemas-microsoft-com:unattend')
+        $document = New-Object Xml.XmlDocument; $document.Load($file)
+        $document.SelectSingleNode("/u:unattend/u:settings[@pass='specialize']/u:component[@name='Microsoft-Windows-Shell-Setup']/u:ComputerName", $names).InnerText | Should -Be 'PC-02'
+    }
+}
+
+Describe 'Protected data' {
+    BeforeAll {
+        foreach ($name in 'Get-CimInstance', 'Set-Acl') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($ClassName, $Filter, $LiteralPath, $AclObject) } } }
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { }
+        Mock Set-PrivateFolder { [void][IO.Directory]::CreateDirectory($Path) }
+        $folder = Join-Path $TestDrive 'private'
+        $secret = 'p"á\ñ:$ `x 日本'
+    }
+    BeforeEach {
+        Mock Get-CimInstance { New-Object psobject -Property @{ UUID = 'AAAA-1'; IdentifyingNumber = 'SN1' } }
+        Write-ProtectedFile -Directory $folder -Name 'd' -Text $secret
+    }
+
+    It 'recovers the text, and the files do not contain it' {
+        Read-ProtectedFile -Directory $folder -Name 'd' | Should -BeExactly $secret
+        foreach ($file in 'd.dat', 'd.key') { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes((Join-Path $folder $file))) | Should -Not -Match ([regex]::Escape($secret)) }
+    }
+    It 'uses a new key every time' {
+        $first = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $folder 'd.key')))
+        Write-ProtectedFile -Directory $folder -Name 'd' -Text $secret
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $folder 'd.key'))) | Should -Not -BeExactly $first
+    }
+    It 'cannot be read on another computer' {
+        Mock Get-CimInstance { New-Object psobject -Property @{ UUID = 'BBBB-2'; IdentifyingNumber = 'SN1' } }
+        { Read-ProtectedFile -Directory $folder -Name 'd' } | Should -Throw 'another computer'
+    }
+    It 'detects a changed byte' {
+        $file = Join-Path $folder 'd.dat'
+        $bytes = [IO.File]::ReadAllBytes($file); $bytes[20] = $bytes[20] -bxor 1; [IO.File]::WriteAllBytes($file, $bytes)
+        { Read-ProtectedFile -Directory $folder -Name 'd' } | Should -Throw 'changed'
+    }
+    It 'deletes both files, and does nothing if they are gone' {
+        Remove-ProtectedFile -Directory $folder -Name 'd'
+        @(Get-ChildItem -LiteralPath $folder).Count | Should -Be 0
+        { Remove-ProtectedFile -Directory $folder -Name 'd' } | Should -Not -Throw
+    }
+    It 'the code is the same in Win-Install.ps1 and in unattend.xml' {
+        $pattern = '(?s)#region Protected data \(this block.*?#endregion'
+        $texts = @('Win-Install.ps1', 'unattend.xml' | ForEach-Object { [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot "..\Media\scripts\$_")), $pattern).Value })
+        $texts[0].Length | Should -BeGreaterThan 1000
+        $texts[0] | Should -BeExactly $texts[1]
+    }
+}
+
+Describe 'Domain account' {
+    BeforeAll {
+        foreach ($name in 'Get-CimInstance') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($ClassName, $Filter) } } }
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+        function Set-Answer([string[]]$Text) { $script:Answers = New-Object Collections.Queue (, $Text) }
+        function New-Check([string]$Status) { New-DomainCheck -Status $Status -Detail 'detail' }
+        $script:Log = New-Object Collections.ArrayList
+        Mock Write-InstallLog { [void]$script:Log.Add($Message) }
+        Mock Write-Host { [void]$script:Log.Add([string]$Object) }
+        Mock Read-Host { $answer = $script:Answers.Dequeue(); if ($AsSecureString) { (New-AccountCredential -User 'x' -Secret $answer).Password } else { $answer } }
+        Mock Connect-InstallNetwork { }
+        $answerFile = Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'
+        $media = New-Object psobject -Property @{ Letter = @() }
+    }
+    BeforeEach { $script:Log.Clear(); $script:Prepared = $null; $DomainOU = ''; $DomainController = ''; $DomainJoinMode = 'Auto' }
+
+    Context 'Request' {
+        It 'user <User> -> <Expected>' -TestCases @(
+            @{ User = 'ana'; Domain = 'corp.example.com'; Expected = 'ana@corp.example.com' }, @{ User = 'ana'; Domain = 'CORP'; Expected = 'CORP\ana' }
+            @{ User = 'OTHER\ana'; Domain = 'corp.example.com'; Expected = 'OTHER\ana' }, @{ User = 'ana@example.com'; Domain = 'corp.example.com'; Expected = 'ana@example.com' }) {
+            param($User, $Domain, $Expected)
+            Format-DomainUser -User $User -Domain $Domain | Should -Be $Expected
+        }
+        It 'asks again until the domain accepts the account' {
+            Set-Answer 'ana', 'bad-Secret1', 'ana', 'good-Secret2'
+            Mock Test-DomainAccount { if ($Credential.GetNetworkCredential().Password -eq 'good-Secret2') { New-Check Valid } else { New-Check Rejected } }
+            $account = Request-DomainAccount -Domain 'corp.example.com' -Server 'corp.example.com'
+            $account.Checked | Should -Be $true
+            $account.Credential.GetNetworkCredential().Password | Should -BeExactly 'good-Secret2'
+            Assert-MockCalled Test-DomainAccount -Times 2 -Exactly -Scope It
+            ($script:Log -join "`n") | Should -Not -Match 'Secret'
+        }
+        It 'a rejected account cannot skip the check' {
+            Set-Answer 'ana', 'bad', ''
+            Mock Test-DomainAccount { New-Check Rejected }
+            Request-DomainAccount -Domain 'corp.example.com' -Server 'corp.example.com' | Should -BeNullOrEmpty
+            ($script:Log -join "`n") | Should -Not -Match 'WITHOUT checking'
+        }
+        It '<Status>: the check can be skipped' -TestCases @(@{ Status = 'Unreachable' }, @{ Status = 'Unknown' }) {
+            param($Status)
+            Set-Answer 'ana', 'pw', '3'
+            Mock Test-DomainAccount { New-Check $Status }
+            $account = Request-DomainAccount -Domain 'corp.example.com' -Server 'corp.example.com'
+            $account.Checked | Should -Be $false
+            $account.Credential.UserName | Should -Be 'ana@corp.example.com'
+        }
+        It 'without a domain controller: check again, change the account, or do not join' {
+            Set-Answer 'ana', 'pw', '1', '2', 'eva', 'pw2', '0'
+            Mock Test-DomainAccount { New-Check Unreachable }
+            Request-DomainAccount -Domain 'corp.example.com' -Server 'corp.example.com' | Should -BeNullOrEmpty
+            Assert-MockCalled Test-DomainAccount -Times 3 -Exactly -Scope It
+            $script:Answers.Count | Should -Be 0
+        }
+        It 'an empty password is never sent: it would open an anonymous session' {
+            Set-Answer 'ana', '', ''
+            Mock Test-DomainAccount { New-Check Valid }
+            Request-DomainAccount -Domain 'corp.example.com' -Server 'corp.example.com' | Should -BeNullOrEmpty
+            Assert-MockCalled Test-DomainAccount -Times 0 -Exactly -Scope It
+        }
+        It 'stops if the organizational unit does not exist, and warns if the computer account does' {
+            Set-Answer 'ana', 'pw'
+            Mock Test-DomainAccount { $check = New-Check Valid; $check.MissingOU = $true; $check }
+            Get-FailureCode { Request-DomainAccount -Domain 'd.e' -Server 'd.e' -OU 'OU=x,DC=d,DC=e' } | Should -Be 10023
+            Set-Answer 'ana', 'pw'
+            Mock Test-DomainAccount { $check = New-Check Valid; $check.ExistingAccount = 'CN=PC,DC=d,DC=e'; $check }
+            (Request-DomainAccount -Domain 'd.e' -Server 'd.e' -Name 'PC').Checked | Should -Be $true
+            ($script:Log -join "`n") | Should -Match 'CN=PC,DC=d,DC=e.*2732'
+        }
+    }
+
+    Context 'Check' {
+        BeforeAll { $credential = New-AccountCredential -User 'ana@d.e' -Secret 'pw' }
+        It 'SMB code <Code> -> <Expected>' -TestCases @(
+            @{ Code = 0; Expected = 'Valid' }, @{ Code = 1326; Expected = 'Rejected' }, @{ Code = 1909; Expected = 'Rejected' }, @{ Code = 1331; Expected = 'Rejected' }
+            @{ Code = 53; Expected = 'Unreachable' }, @{ Code = 1231; Expected = 'Unreachable' }, @{ Code = 5; Expected = 'Unknown' }, @{ Code = 1219; Expected = 'Unknown' }) {
+            param($Code, $Expected)
+            Mock Connect-SmbShare { $Code }
+            Mock Disconnect-ImageShare { }
+            (Test-DomainSmb -Server 's' -Credential $credential).Status | Should -Be $Expected
+            Assert-MockCalled Connect-SmbShare -Times 1 -Exactly -Scope It -ParameterFilter { $Root -eq '\\s\IPC$' -and $SignOnly }
+        }
+        It 'without LDAP in WinPE the result is Unknown, not a failure' {
+            Mock Add-Type { throw 'not found' }
+            (Test-DomainLdap -Server 's' -Credential $credential).Status | Should -Be 'Unknown'
+        }
+    }
+
+    Context 'Order of the checks' {
+        BeforeAll { $credential = New-AccountCredential -User 'ana@d.e' -Secret 'pw' }
+        It 'LDAP <Ldap>: SMB is tried <Times> times' -TestCases @(
+            @{ Ldap = 'Valid'; Times = 0 }, @{ Ldap = 'Rejected'; Times = 0 }, @{ Ldap = 'Unreachable'; Times = 1 }, @{ Ldap = 'Unknown'; Times = 1 }) {
+            param($Ldap, $Times)
+            Mock Test-DomainLdap { New-Check $Ldap }
+            Mock Test-DomainSmb { New-Check Valid }
+            (Test-DomainAccount -Server 's' -Credential $credential).Status | Should -Be $(if ($Ldap -eq 'Rejected') { 'Rejected' } else { 'Valid' })
+            Assert-MockCalled Test-DomainSmb -Times $Times -Exactly -Scope It
+        }
+    }
+
+    Context 'Decision to join' {
+        BeforeAll { Mock Request-DomainAccount { New-Object psobject -Property @{ Credential = (New-AccountCredential -User 'ana@d.e' -Secret 'pw'); Checked = $true } } }
+        It '<Case>' -TestCases @(
+            @{ Case = 'Off: never asks'; JoinMode = 'Off'; Disk = 'Menu'; Name = 'd.e'; Answer = @(); Expected = '' }
+            @{ Case = 'menu: Enter accepts the configured domain'; JoinMode = 'Auto'; Disk = 'Menu'; Name = 'd.e'; Answer = @(''); Expected = 'd.e' }
+            @{ Case = 'menu: 0 does not join'; JoinMode = 'Auto'; Disk = 'Menu'; Name = 'd.e'; Answer = @('0'); Expected = '' }
+            @{ Case = 'menu without a configured domain: Enter does not join'; JoinMode = 'Auto'; Disk = 'Menu'; Name = ''; Answer = @(''); Expected = '' }
+            @{ Case = 'menu: another domain, after one that is not valid'; JoinMode = 'Auto'; Disk = 'Menu'; Name = ''; Answer = @('a b', 'x.y.z'); Expected = 'x.y.z' }
+            @{ Case = 'unattended with a domain: joins'; JoinMode = 'Auto'; Disk = 'Format'; Name = 'd.e'; Answer = @(); Expected = 'd.e' }
+            @{ Case = 'unattended without a domain: does not join'; JoinMode = 'Auto'; Disk = 'Format'; Name = ''; Answer = @(); Expected = '' }) {
+            param($Case, $JoinMode, $Disk, $Name, $Answer, $Expected)
+            $DomainJoinMode = $JoinMode; $DiskMode = $Disk; $DomainName = $Name
+            Set-Answer $Answer
+            $join = Resolve-DomainJoin -Media $media -AnswerFile $answerFile -Name 'PC'
+            "$(if ($join) { $join.Domain })" | Should -Be $Expected
+            Assert-MockCalled Connect-InstallNetwork -Times $(if ($Expected) { 1 } else { 0 }) -Exactly -Scope It
+        }
+        It 'the configured unit and controller are used only with the configured domain' {
+            $DiskMode = 'Menu'; $DomainName = 'd.e'; $DomainOU = 'OU=x,DC=d,DC=e'; $DomainController = 'dc1.d.e'
+            Set-Answer ''
+            (Resolve-DomainJoin -Media $media -AnswerFile $answerFile).OU | Should -Be 'OU=x,DC=d,DC=e'
+            Assert-MockCalled Request-DomainAccount -Times 1 -Exactly -Scope It -ParameterFilter { $Server -eq 'dc1.d.e' }
+            Set-Answer 'x.y'
+            $join = Resolve-DomainJoin -Media $media -AnswerFile $answerFile
+            "$($join.OU)$($join.Controller)" | Should -Be ''
+        }
+        It 'unattended and nobody types the account: stops before touching the disk' {
+            Mock Request-DomainAccount { }
+            $DiskMode = 'Format'; $DomainName = 'd.e'
+            Get-FailureCode { Resolve-DomainJoin -Media $media -AnswerFile $answerFile } | Should -Be 10023
+        }
+        It 'an answer file that cannot join: stops if there is a domain, and does not ask if there is none' {
+            $file = Join-Path $TestDrive 'plain.xml'
+            [IO.File]::WriteAllText($file, '<unattend xmlns="urn:schemas-microsoft-com:unattend"><settings pass="specialize"/></unattend>')
+            $DiskMode = 'Menu'; $DomainName = 'd.e'
+            foreach ($path in $file, '') { Get-FailureCode { Resolve-DomainJoin -Media $media -AnswerFile $path } | Should -Be 10023 }
+            $DomainName = ''
+            Resolve-DomainJoin -Media $media -AnswerFile $file | Should -BeNullOrEmpty
+            Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+        }
+        It 'a prepared account is used without asking or connecting' {
+            $script:Prepared = New-Object psobject -Property @{ DomainName = 'd.e'; DomainCredential = (New-AccountCredential -User 'eva@d.e' -Secret 'x') }
+            $DiskMode = 'Format'; $DomainName = 'd.e'
+            (Resolve-DomainJoin -Media $media -AnswerFile $answerFile).Credential.UserName | Should -Be 'eva@d.e'
+            Assert-MockCalled Request-DomainAccount -Times 0 -Exactly -Scope It
+            Assert-MockCalled Connect-InstallNetwork -Times 0 -Exactly -Scope It
+        }
+    }
+
+    Context 'Handover to the new Windows' {
+        BeforeAll { $join = New-Object psobject -Property @{ Domain = 'd.e'; OU = ''; Controller = ''; Credential = (New-AccountCredential -User 'ana@d.e' -Secret 'pw-Secret') } }
+        It 'edition <Edition>: stopped before the disk is touched = <Stopped>' -TestCases @(
+            @{ Edition = 'Core'; Stopped = $true }, @{ Edition = 'CoreSingleLanguage'; Stopped = $true }, @{ Edition = 'Professional'; Stopped = $false }, @{ Edition = 'Enterprise'; Stopped = $false }, @{ Edition = ''; Stopped = $false }) {
+            param($Edition, $Stopped)
+            $source = New-Object psobject -Property @{ Detail = (New-Object psobject -Property @{ Name = 'W'; EditionId = $Edition }) }
+            Get-FailureCode { Assert-DomainEdition -Source $source } | Should -Be $(if ($Stopped) { 10010 } else { 'no error' })
+        }
+        It 'the account goes only in the protected file' {
+            $script:Saved = $null
+            Mock Write-ProtectedFile { $script:Saved = @{ Directory = $Directory; Text = $Text } }
+            Install-DomainJoin -Join $join -Name 'PC' -EditionId 'Professional' -WindowsLetter W
+            $script:Saved.Directory | Should -Be 'W:\Windows\Win-Install'
+            $data = $script:Saved.Text | ConvertFrom-Json
+            $data.Password | Should -BeExactly 'pw-Secret'
+            $data.ComputerName | Should -Be 'PC'
+            ($script:Log -join "`n") | Should -Not -Match 'pw-Secret'
+        }
+        It 'Home, or an error: warns and does not stop an installation that is already done' {
+            Mock Write-ProtectedFile { throw 'x' }
+            Mock Remove-ProtectedFile { }
+            Get-FailureCode { Install-DomainJoin -Join $join -Name 'PC' -EditionId 'Core' -WindowsLetter W } | Should -Be 'no error'
+            Assert-MockCalled Write-ProtectedFile -Times 0 -Exactly -Scope It
+            Get-FailureCode { Install-DomainJoin -Join $join -Name 'PC' -EditionId 'Professional' -WindowsLetter W } | Should -Be 'no error'
+            Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        }
+    }
+}
+
+Describe 'DomainScript in unattend.xml' {
+    BeforeAll {
+        foreach ($name in 'Get-CimInstance', 'Get-ScheduledTask', 'Unregister-ScheduledTask') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($ClassName, $TaskName, $Confirm) } } }
+        if (-not $env:SystemRoot) { $env:SystemRoot = [IO.Path]::GetTempPath() }
+        $xml = New-Object Xml.XmlDocument
+        $xml.Load((Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'))
+        $file = Join-Path $TestDrive 'domain.ps1'
+        [IO.File]::WriteAllText($file, $xml.GetElementsByTagName('DomainScript').Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
+        . $file -Stage LoadOnly
+        $script:Log = New-Object Collections.ArrayList
+        function New-JoinText([string]$OU = '', [string]$Created = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) {
+            ConvertTo-Json @{ Domain = 'd.e'; OU = $OU; Controller = ''; ComputerName = ''; RetryHours = 72; User = 'ana@d.e'; Password = 'pw-Secret'; Created = $Created }
+        }
+        Mock Write-DomainLog { [void]$script:Log.Add($Message) }
+        Mock Remove-ProtectedFile { }
+        Mock Unregister-ScheduledTask { }
+        Mock Show-Notice { }
+        Mock Restart-Device { }
+        Mock Start-Sleep { }
+    }
+    BeforeEach {
+        $script:Log.Clear()
+        Mock Get-JoinState { '' }
+        Mock Test-NamePending { $false }
+        Mock Read-ProtectedFile { New-JoinText }
+        Mock Get-ScheduledTask { }
+    }
+
+    It 'joins, deletes the account, and restarts' {
+        Mock Invoke-NetJoin { 0 }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 1 -Exactly -Scope It -ParameterFilter { $Target -eq 'd.e' -and $Option -eq 3 }
+        Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        Assert-MockCalled Unregister-ScheduledTask -Times 1 -Exactly -Scope It
+        Assert-MockCalled Restart-Device -Times 1 -Exactly -Scope It
+        ($script:Log -join "`n") | Should -Not -Match 'pw-Secret'
+    }
+    It 'keeps the account and tries again while there is no domain controller' {
+        $script:Codes = New-Object Collections.Queue (, @(1355, 1355, 53, 0))
+        Mock Invoke-NetJoin { $script:Codes.Dequeue() }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 4 -Exactly -Scope It
+        Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        Assert-MockCalled Restart-Device -Times 1 -Exactly -Scope It
+    }
+    It 'code <Code>: does not insist, deletes the account, and says so' -TestCases @(@{ Code = 1326 }, @{ Code = 1909 }, @{ Code = 5 }, @{ Code = 2732 }, @{ Code = 8557 }) {
+        param($Code)
+        Mock Invoke-NetJoin { $Code }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 1 -Exactly -Scope It
+        Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        Assert-MockCalled Show-Notice -Times 1 -Exactly -Scope It
+        Assert-MockCalled Restart-Device -Times 0 -Exactly -Scope It
+    }
+    It 'an account that exists in another unit is used where it is' {
+        Mock Read-ProtectedFile { New-JoinText -OU 'OU=x,DC=d,DC=e' }
+        Mock Invoke-NetJoin { if ($OU) { 2224 } else { 0 } }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 1 -Exactly -Scope It -ParameterFilter { -not $OU -and $Option -eq 1 }
+        Assert-MockCalled Restart-Device -Times 1 -Exactly -Scope It
+    }
+    It 'uses the new name if Windows has not restarted since it was set' {
+        Mock Test-NamePending { $true }
+        Mock Invoke-NetJoin { 0 }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 1 -Exactly -Scope It -ParameterFilter { $Option -eq 0x403 }
+    }
+    It 'waits for the task that restores the network' {
+        $script:Left = 3
+        Mock Get-ScheduledTask { if ($script:Left-- -gt 0) { 'task' } }
+        Mock Invoke-NetJoin { 0 }
+        Invoke-Join
+        Assert-MockCalled Start-Sleep -Times 3 -Exactly -Scope It
+        Assert-MockCalled Invoke-NetJoin -Times 1 -Exactly -Scope It
+    }
+    It '<Case>: finishes without trying to join' -TestCases @(@{ Case = 'expired account' }, @{ Case = 'unreadable data' }, @{ Case = 'already in a domain' }) {
+        param($Case)
+        Mock Invoke-NetJoin { 0 }
+        switch ($Case) {
+            'expired account' { Mock Read-ProtectedFile { New-JoinText -Created '2020-01-01 00:00:00' } }
+            'unreadable data' { Mock Read-ProtectedFile { throw 'x' } }
+            'already in a domain' { Mock Get-JoinState { 'd.e' } }
+        }
+        Invoke-Join
+        Assert-MockCalled Invoke-NetJoin -Times 0 -Exactly -Scope It
+        Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        Assert-MockCalled Unregister-ScheduledTask -Times 1 -Exactly -Scope It
+    }
+}
+
+Describe 'Prepared reinstallation in WinPE' {
+    BeforeAll {
+        foreach ($name in 'Get-Disk', 'Get-Partition', 'Get-CimInstance', 'Get-PhysicalDisk') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($Number, $DiskNumber, $PartitionNumber, $DriveLetter, $ClassName, $Filter) } } }
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        if (-not $env:SystemRoot) { $env:SystemRoot = $env:TEMP }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+        function New-Text([double]$Hours = 0, [int]$Version = 1) {
+            ConvertTo-Json -Depth 5 @{
+                Version = $Version; Created = (Get-Date).AddHours(-$Hours).ToString('yyyy-MM-dd HH:mm:ss'); Setting = @{ DiskMode = 'Format'; DomainName = 'd.e' }; WifiProfile = ''
+                Disk = @{ Guid = '{g1}'; Size = 512GB; PartitionGuid = '{p3}' }; DomainCredential = @{ User = 'ana@d.e'; Password = 'x' }; ServerCredential = @(@{ Server = 'srv'; User = 'u'; Password = 'y' })
+            }
+        }
+        function New-Inventory([string]$Reason = '') { New-Object psobject -Property @{ Number = 2; Name = 'D'; Size = 512GB; IsSsd = $true; Reason = $Reason } }
+        $script:Log = New-Object Collections.ArrayList
+        Mock Write-InstallLog { [void]$script:Log.Add($Message) }
+        Mock Get-CimInstance { New-Object psobject -Property @{ DeviceID = 'D:'; DriveType = 3 } }
+        Mock Test-VolumeFile { $true }
+    }
+    BeforeEach {
+        $script:Prepared = ConvertFrom-PreparedText -Text (New-Text) -Letter D; $DiskMode = 'Format'; $SsdOverprovision = $true
+        Mock Get-Disk { New-Object psobject -Property @{ Number = 0; Guid = '{g0}'; Size = 512GB }; New-Object psobject -Property @{ Number = 2; Guid = '{g1}'; Size = 512GB } }
+        Mock Get-Partition { New-Object psobject -Property @{ PartitionNumber = 3; Guid = '{p3}' } }
+        Mock Get-PartitionInfo { New-Object psobject -Property @{ Number = 3; Letter = 'D'; HasWindows = $true; Locked = $false } }
+    }
+    AfterAll { $script:Prepared = $null; $script:StagedDisk = -1; $script:StagedLetter = '' }
+
+    It 'reads the settings and the accounts' {
+        $script:Prepared.Setting.DiskMode | Should -Be 'Format'
+        $script:Prepared.DomainCredential.UserName | Should -Be 'ana@d.e'
+        $script:Prepared.ServerCredential['srv'].GetNetworkCredential().Password | Should -Be 'y'
+    }
+    It 'ignores what is <Case>' -TestCases @(@{ Case = 'too old' }, @{ Case = 'in an unknown format' }, @{ Case = 'for another computer' }) {
+        param($Case)
+        switch ($Case) {
+            'too old' { Mock Read-ProtectedFile { New-Text -Hours 25 } }
+            'in an unknown format' { Mock Read-ProtectedFile { New-Text -Version 2 } }
+            'for another computer' { Mock Read-ProtectedFile { throw 'the file was changed or belongs to another computer' } }
+        }
+        $script:Log.Clear()
+        Find-PreparedInstall | Should -BeNullOrEmpty
+        ($script:Log -join "`n") | Should -Match 'ignored'
+    }
+    It 'finds one that is valid' {
+        Mock Read-ProtectedFile { New-Text -Hours 3 }
+        (Find-PreparedInstall).Letter | Should -Be 'D'
+    }
+    It 'recognizes the disk by its identifier, even if the number changed' {
+        $plan = Get-UnattendedPlan -Inventory (New-Inventory)
+        $plan.Action | Should -Be 'Format'
+        $plan.Disk.Number | Should -Be 2
+        $plan.ReserveMB | Should -BeGreaterThan 0
+    }
+    It 'WindowsOld: recognizes the partition' {
+        $DiskMode = 'WindowsOld'
+        (Get-UnattendedPlan -Inventory (New-Inventory)).Partition.Number | Should -Be 3
+    }
+    It 'stops if <Case> (code <Code>)' -TestCases @(
+        @{ Case = 'the disk is not there'; Code = 10024 }, @{ Case = 'the disk has a clone'; Code = 10024 }, @{ Case = 'the size is different'; Code = 10024 }
+        @{ Case = 'the disk is now the media'; Code = 10005 }, @{ Case = 'the partition is gone'; Code = 10024 }, @{ Case = 'the partition is locked'; Code = 10017 }) {
+        param($Case, $Code)
+        $reason = ''
+        switch ($Case) {
+            'the disk is not there' { Mock Get-Disk { New-Object psobject -Property @{ Number = 0; Guid = '{g0}'; Size = 512GB } } }
+            'the disk has a clone' { Mock Get-Disk { foreach ($n in 1, 2) { New-Object psobject -Property @{ Number = $n; Guid = '{g1}'; Size = 512GB } } } }
+            'the size is different' { Mock Get-Disk { New-Object psobject -Property @{ Number = 2; Guid = '{g1}'; Size = 256GB } } }
+            'the disk is now the media' { $reason = 'INSTALLATION MEDIA' }
+            'the partition is gone' { $DiskMode = 'WindowsOld'; Mock Get-Partition { New-Object psobject -Property @{ PartitionNumber = 3; Guid = '{other}' } } }
+            'the partition is locked' { $DiskMode = 'WindowsOld'; Mock Get-PartitionInfo { New-Object psobject -Property @{ Number = 3; Letter = 'D'; HasWindows = $false; Locked = $true } } }
+        }
+        Get-FailureCode { Get-UnattendedPlan -Inventory (New-Inventory $reason) } | Should -Be $Code
+    }
+    Context 'WinPE started from the target disk' {
+        BeforeAll { $env:WINPE_MEDIA = ''; $env:SystemDrive = 'X:' }
+        BeforeEach {
+            $script:Source = 'D:\'; $script:NumberOf = @{ D = 2; W = 2; E = 5 }; $script:Bus = 'NVMe'
+            Mock Test-Path { $false }
+            Mock Get-ItemProperty { New-Object psobject -Property @{ PEBootRamdiskSourceDrive = $script:Source } }
+            Mock Find-BootMediaLetter { }
+            Mock Test-VolumeFile { $true }
+            Mock Get-CimInstance { New-Object psobject -Property @{ DeviceID = 'D:'; DriveType = 3; Size = 1GB } } -ParameterFilter { -not $Filter }
+            Mock Get-CimInstance { } -ParameterFilter { $Filter }
+            Mock Resolve-DriveLetter {
+                $known = $script:NumberOf.ContainsKey($Letter)
+                New-Object psobject -Property @{ Letter = $Letter; Kind = $(if ($known) { 'Disk' } else { 'Unknown' }); Number = $(if ($known) { $script:NumberOf[$Letter] } else { -1 }) }
+            }
+            Mock Get-Disk { New-Object psobject -Property @{ Number = $Number; Guid = '{g1}'; Size = 512GB; BusType = $script:Bus; Path = 'p'; SerialNumber = 's'; FriendlyName = 'D' } }
+            Set-StagedDisk -Letter D
+        }
+        It '<Case>: the disk can be erased, also in the second step (SSD reserve)' -TestCases @(
+            @{ Case = 'Windows still reports the old letter'; Source = 'D:\'; Gone = $true }, @{ Case = 'Windows reports the new partition of the same disk'; Source = 'W:\'; Gone = $true }
+            @{ Case = 'before erasing'; Source = 'D:\'; Gone = $false }) {
+            param($Case, $Source, $Gone)
+            $script:Source = $Source
+            if ($Gone) { $script:NumberOf.Remove('D') }
+            $disk = New-Object psobject -Property @{ Number = 2; Fingerprint = 'p|s|D|549755813888' }
+            Get-FailureCode { Assert-DiskSafe -Disk $disk } | Should -Be 'no error'
+        }
+        It 'another disk that WinPE reports as its source is still protected' {
+            $script:Source = 'E:\'
+            Get-FailureCode { Assert-DiskSafe -Disk (New-Object psobject -Property @{ Number = 5; Fingerprint = 'p|s|D|549755813888' }) } | Should -Be 10007
+        }
+        It 'the script leaves the disk before it is erased, even if that disk has a boot.wim' {
+            Mock Find-DiskFile { 'D:\sources\boot.wim' }
+            Get-RelocationDisk -ScriptDirectory 'D:\scripts' | Should -Be 2
+            $script:StagedDisk = -1; $script:StagedLetter = ''
+            Get-RelocationDisk -ScriptDirectory 'D:\scripts' | Should -Be -1
+        }
+        It 'without prepared answers, finds the disk by the copy of WinPE' {
+            $script:StagedDisk = -1; $script:StagedLetter = ''
+            Set-StagedDisk
+            "$($script:StagedDisk) $($script:StagedLetter)" | Should -Be '2 D'
+        }
+        It 'a removable drive never counts as the target' {
+            $script:Bus = 'USB'
+            Set-StagedDisk -Letter D
+            $script:StagedDisk | Should -Be -1
+        }
+    }
+    It 'what was copied from an ISO (read-only) can be changed and deleted' {
+        $folder = Join-Path $TestDrive 'iso'; [void][IO.Directory]::CreateDirectory((Join-Path $folder 'sub'))
+        $file = Join-Path (Join-Path $folder 'sub') 'a.txt'
+        [IO.File]::WriteAllText($file, 'x'); [IO.File]::SetAttributes($file, [IO.FileAttributes]::ReadOnly)
+        Clear-ReadOnly -Path $folder
+        (New-Object IO.FileInfo($file)).IsReadOnly | Should -Be $false
+    }
+    It 'deletes its files and boot entries, but not a scripts folder that it did not create' {
+        $scripts = Join-Path $TestDrive 'scripts'; $folder = Join-Path $TestDrive 'prepared'
+        Mock Get-PreparedDirectory { $folder }
+        Mock Get-PreparedScriptDirectory { $scripts }
+        Mock Invoke-Tool { New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+        foreach ($own in $false, $true) {
+            foreach ($path in $scripts, $folder) { [void][IO.Directory]::CreateDirectory($path) }
+            [IO.File]::WriteAllText((Join-Path $folder 'boot.json'), '{"Entry":["{a}","{b}"]}')
+            if ($own) { [IO.File]::WriteAllText((Join-Path $scripts 'Win-Install.staged'), '') }
+            Remove-PreparedBoot -Letter D -SystemLetter S
+            [IO.Directory]::Exists($folder) | Should -Be $false
+            [IO.Directory]::Exists($scripts) | Should -Be (-not $own)
+        }
+        Assert-MockCalled Invoke-Tool -Times 4 -Exactly -Scope It -ParameterFilter { $ArgumentList[0] -eq '/store' -and $ArgumentList[1] -eq 'S:\EFI\Microsoft\Boot\BCD' -and $ArgumentList[2] -eq '/delete' }
+    }
+}
+
+Describe 'Delivered settings file' {
+    It 'every name is a parameter of Win-Install.ps1, and no account is preset' {
+        $command = Get-Command (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        $json = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.json')) | ConvertFrom-Json
+        foreach ($property in @($json.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') })) { $command.Parameters.ContainsKey($property.Name) | Should -Be $true }
+        "$($json.ObfuscatedCredential)$($json.DomainName)$($json.ComputerName)" | Should -Be ''
     }
 }

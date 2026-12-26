@@ -23,12 +23,20 @@
     CREDENTIALS: if a web server or a share asks for them, or rejects ObfuscatedCredential, they are requested on the screen,
     also in unattended mode. This happens before any disk is modified.
 
+    COMPUTER NAME AND DOMAIN: the menu asks for the name (it shows the serial number) and for the domain to join. The account is requested
+    on the screen and checked with a domain controller before any disk is modified. The check can be skipped only if it cannot be completed.
+    WinPE does not join the domain: the new Windows does it after the first boot (DomainScript in unattend.xml). Until then the account is
+    stored encrypted, with a random key made for this installation, in a folder that only SYSTEM and administrators can open.
+
+    PREPARED REINSTALLATION: Start-WinReinstall.ps1 asks and checks everything from the Windows that will be replaced, and leaves the answers
+    in \Win-Install.prepared. If this script finds them, it uses them without asking. They are valid once, on that computer, and for a limited time.
+
     CONFIGURATION: WinPE calls this script without parameters. Values are taken, from highest to lowest priority, from:
-    the command line, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
+    the command line, the prepared reinstallation, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 1.7.2 (2026-12-26)
+    Version     : 1.0.0 (2026-12-26)
     Author      : <fill in>
 
     Exit codes:
@@ -37,7 +45,7 @@
         10001  Invalid environment (not WinPE, not UEFI, or missing tools)
         10002  Invalid configuration
         10003  Another instance is already running
-        10004  (unused since version 1.2.0)
+        10004  (Start-WinReinstall.ps1) The restart into WinPE could not be prepared
         10005  No valid target disk (for example, the only disk is the installation media)
         10006  Several possible targets and none was specified
         10007  The selected disk changed or is no longer safe
@@ -56,6 +64,8 @@
         10020  Image signature missing or not valid
         10021  The server asks for credentials and none were entered
         10022  A secure connection could not be established
+        10023  The domain settings cannot be used, or the domain account was not entered
+        10024  The prepared reinstallation does not match this computer
 
 .EXAMPLE
     .\Win-Install.ps1
@@ -174,6 +184,49 @@ param(
     [ValidatePattern('^$|^([A-Za-z]:)?[\\/]?[^:*?"<>|]+\.xml$')]
     [string]$UnattendPath = '',
 
+    # --- Computer name and domain (applied by the answer file: they need UnattendPath) ---
+    # Name of the new Windows. %SERIAL% is replaced with the serial number, for example 'PC-%SERIAL%'; if it does not fit in 15 characters, its end is kept.
+    # When the name is requested, this is the suggested one. Empty: the serial number is suggested or, without questions, Windows chooses a random name.
+    [ValidatePattern('^$|^[A-Za-z0-9-]*(%SERIAL%[A-Za-z0-9-]*)?$')]
+    [string]$ComputerName = '',
+
+    # Auto: asks with DiskMode Menu; the unattended modes use ComputerName without asking. Prompt: always asks. Off: never asks.
+    [ValidateSet('Auto', 'Prompt', 'Off')]
+    [string]$ComputerNameMode = 'Auto',
+
+    # DNS name of the Active Directory domain to join, for example 'corp.example.com'. Empty = none.
+    [ValidatePattern('^$|^(?=.{1,255}$)[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$')]
+    [string]$DomainName = '',
+
+    # Auto: with DiskMode Menu, asks for the domain (DomainName is the suggested one); the unattended modes join only if DomainName is set. Off: never joins.
+    # The account is always requested on the screen, also in unattended mode. It is never read from the JSON file.
+    [ValidateSet('Auto', 'Off')]
+    [string]$DomainJoinMode = 'Auto',
+
+    # Organizational unit for the computer account, for example 'OU=Laptops,DC=corp,DC=example,DC=com'. Empty = the default one of the domain.
+    [ValidatePattern('^$|^(OU|CN)=.+,DC=.+$')]
+    [string]$DomainOU = '',
+
+    # Domain controller used to check the account and to join, with its full DNS name: a short name can make the join fail. Empty = Windows finds one through DNS.
+    [ValidatePattern('^$|^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$')]
+    [string]$DomainController = '',
+
+    # Seconds to wait for a domain controller through LDAP when checking the account. SMB uses the time limits of Windows.
+    [ValidateRange(3, 120)]
+    [int]$DomainCheckTimeoutSec = 15,
+
+    # The new Windows keeps trying to join while there is no domain controller. After this many hours it stops, and deletes the account.
+    [ValidateRange(12, 720)]
+    [int]$DomainJoinRetryHours = 72,
+
+    # --- Prepared reinstallation (Start-WinReinstall.ps1) ---
+    # A preparation older than this is ignored, so a forgotten one can never erase a disk.
+    [ValidateRange(1, 168)]
+    [int]$PreparedMaxAgeHours = 24,
+
+    # Do not use the prepared reinstallation, even if there is one.
+    [switch]$IgnorePrepared,
+
     # Auto: bcdboot decides. CA2023: forces the files signed with Windows UEFI CA 2023 (bcdboot /bootex).
     [ValidateSet('Auto', 'CA2023')]
     [string]$BootSignature = 'Auto',
@@ -260,6 +313,13 @@ $script:NetworkApi = $null
 $script:TrustedKey = @()          # Public keys found next to the script
 $script:ChosenName = ''          # Edition chosen in the menu, to avoid asking twice
 $script:OldState = $null          # Move to Windows.old in progress, so it can be undone
+$script:Prepared = $null          # Prepared reinstallation in use
+$script:Preparing = $false        # $true only in Start-WinReinstall.ps1, which runs in Windows and not in WinPE
+$script:StagedDisk = -1           # Disk with the copy of WinPE that Start-WinReinstall.ps1 left. It is the target, not the media
+$script:StagedLetter = ''
+$script:NetworkTried = $false
+$script:UncheckedServer = @()      # Start-WinReinstall.ps1: servers whose account could not be checked
+$script:PreparedFolder = 'Win-Install.prepared'
 $script:EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $script:BasicType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
 
@@ -360,6 +420,12 @@ function Invoke-ConsoleTool {
     $process.ExitCode
 }
 
+function Get-ErrorText {
+    # Windows error code with its description.
+    param([int]$Code)
+    "error ${Code}: $((New-Object ComponentModel.Win32Exception($Code)).Message)"
+}
+
 function Read-Choice {
     # Asks until it gets one of the valid options.
     param([string]$Prompt, [string[]]$Valid)
@@ -398,7 +464,36 @@ function Get-BootSourceLetter {
     $wpeutil = Join-Path $env:SystemRoot 'System32\wpeutil.exe'
     if (Test-Path -LiteralPath $wpeutil) { [void](Invoke-Tool -FilePath $wpeutil -ArgumentList 'UpdateBootInfo') }
     $control = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -ErrorAction SilentlyContinue
-    if ($control -and $control.PSObject.Properties['PEBootRamdiskSourceDrive']) { ([string]$control.PEBootRamdiskSourceDrive) }
+    $source = if ($control -and $control.PSObject.Properties['PEBootRamdiskSourceDrive']) { [string]$control.PEBootRamdiskSourceDrive } else { '' }
+    # In a prepared reinstallation, WinPE boots from a copy on the disk of the previous Windows. That disk is the target, not the media.
+    # The disk is compared, and not only the letter: after erasing it, Windows can report another partition of the same disk.
+    if ($source -match '^([A-Za-z]):' -and $script:StagedDisk -ge 0) {
+        $letter = $Matches[1]
+        if ($letter -eq $script:StagedLetter) { return }
+        $drive = Resolve-DriveLetter -Letter $letter
+        if ($drive.Kind -eq 'Disk' -and $drive.Number -eq $script:StagedDisk) { return }
+    }
+    if ($source) { $source }
+}
+
+function Set-StagedDisk {
+    # Remembers the disk with the copy of WinPE. Letter: the one with the prepared answers. Without it, it is looked for:
+    # the answers can be used up or ignored, and the disk is still the target and not the media.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Letter = '')
+    $script:StagedDisk = -1; $script:StagedLetter = ''
+    $letters = if ($Letter) { @($Letter) } else {
+        @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 3 } | ForEach-Object { ([string]$_.DeviceID).TrimEnd(':') } |
+            Where-Object { Test-VolumeFile -Letter $_ -Path "\$($script:PreparedFolder)\boot.json" })
+    }
+    foreach ($item in $letters) {
+        $drive = Resolve-DriveLetter -Letter $item
+        if ($drive.Kind -ne 'Disk') { continue }
+        $disk = Get-Disk -Number $drive.Number -ErrorAction SilentlyContinue
+        if (-not $disk -or @('USB', 'SD', 'MMC') -contains [string]$disk.BusType) { continue }
+        $script:StagedDisk = $drive.Number; $script:StagedLetter = $item
+        return
+    }
 }
 
 function Test-NetworkBoot {
@@ -513,6 +608,7 @@ function Get-RelocationDisk {
     if ($drive.Kind -ne 'Disk') { return -1 }
     $disk = Get-Disk -Number $drive.Number -ErrorAction SilentlyContinue
     if (-not $disk -or $AllowedBusType -notcontains [string]$disk.BusType -or @('USB', 'SD', 'MMC') -contains [string]$disk.BusType) { return -1 }
+    if ($drive.Number -eq $script:StagedDisk) { return $drive.Number }
     # With no other boot source identified, a disk with boot.wim (or the one WinPE reports) is treated as media.
     if (@(Find-BootMediaLetter).Count -eq 0 -and -not (Test-NetworkBoot)) {
         if (Find-DiskFile -Number $drive.Number -Path '\sources\boot.wim') { return -1 }
@@ -558,7 +654,16 @@ function Copy-ScriptToMemory {
         $result.Parameter['UnattendPath'] = Join-Path $Destination 'unattend.xml'
         [IO.File]::Copy($found, $result.Parameter['UnattendPath'], $true)
     }
+    Clear-ReadOnly -Path $Destination
     $result
+}
+
+function Clear-ReadOnly {
+    # What is copied from an ISO is read-only, and could not be changed or deleted later.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Path)
+    $files = if ([IO.Directory]::Exists($Path)) { [IO.Directory]::GetFiles($Path, '*', [IO.SearchOption]::AllDirectories) } else { @($Path) }
+    foreach ($file in $files) { [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal) }
 }
 
 function Find-DiskFile {
@@ -577,6 +682,8 @@ function Get-MediaDiskReason {
     param([Parameter(Mandatory = $true)] [psobject]$Disk, [Parameter(Mandatory = $true)] [psobject]$Media)
     if ($Media.DiskNumber -contains [int]$Disk.Number) { return 'INSTALLATION MEDIA (contains this script or the WinPE boot files)' }
     if ($Media.Identified) { return '' }
+    # Chosen as the target in the previous Windows. What follows are only guesses for when the media is unknown.
+    if ([int]$Disk.Number -eq $script:StagedDisk) { return '' }
     if (@('USB', 'SD', 'MMC') -contains [string]$Disk.BusType) { return "POSSIBLE INSTALLATION MEDIA (removable, $($Disk.BusType))" }
     # Media without a partition table: the volume takes up the whole disk.
     foreach ($size in $Media.UnknownSize) {
@@ -830,14 +937,15 @@ function Unlock-TargetVolume {
 }
 
 function Suspend-TargetBitLocker {
-    # Without this, the new Windows would ask for the recovery key on first boot.
-    param([string]$Letter)
+    # Without this, the new Windows would ask for the recovery key on first boot. RebootCount 0 = until it is resumed by hand.
+    param([string]$Letter, [uint32]$RebootCount = 0)
     $volume = Get-BitLockerVolumeInfo -Letter $Letter
     if (-not $volume) { return $false }
     if ([int](Invoke-CimMethod -InputObject $volume -MethodName GetProtectionStatus).ProtectionStatus -ne 1) { return $false }
-    $result = Invoke-CimMethod -InputObject $volume -MethodName DisableKeyProtectors -Arguments @{ DisableCount = [uint32]0 }
+    $result = Invoke-CimMethod -InputObject $volume -MethodName DisableKeyProtectors -Arguments @{ DisableCount = $RebootCount }
     if ($result.ReturnValue -ne 0) { Stop-Install -Code 10017 -Message ('Could not suspend BitLocker on {0}: (0x{1:X8}).' -f $Letter, $result.ReturnValue) }
-    Write-InstallLog -Level WARN -Message "BitLocker is now suspended on ${Letter}:. Resume it from the new Windows."
+    if ($RebootCount) { Write-InstallLog -Level WARN -Message "BitLocker is suspended on ${Letter}: until this Windows has started $RebootCount time(s)." }
+    else { Write-InstallLog -Level WARN -Message "BitLocker is now suspended on ${Letter}:. Resume it from the new Windows." }
     $true
 }
 #endregion
@@ -991,12 +1099,23 @@ function Write-NetworkMessage([string]$Message, [string]$Level = 'INFO') { Write
 
 function Connect-InstallNetwork {
     # Sets up the network before the first network source. If it fails, the sources are still tried: each one has its own time limit.
+    # Does nothing if it was already done, or in the running Windows, which manages its own network.
     param([psobject]$Media)
+    if ($script:NetworkTried -or $script:Preparing) { return }
+    $script:NetworkTried = $true
     # Unattended installations must never stop at a menu.
     $mode = if ($WifiMode -eq 'Prompt' -and $DiskMode -ne 'Menu') { 'ProfileOnly' } else { $WifiMode }
     $folders = @(Get-UnattendCandidate -Path $WifiProfilePath -ScriptDirectory $PSScriptRoot -MediaLetter $Media.Letter)
-    try { [void](Initialize-Network -Order $NetworkOrder -EthernetTimeoutSec $EthernetTimeoutSec -WifiTimeoutSec $WifiTimeoutSec -WifiMode $mode -ProfileFolder $folders) }
-    catch { Write-InstallLog -Level WARN -Message "Network setup failed: $($_.Exception.Message)" }
+    $own = Join-Path $env:TEMP 'Win-Install-wifi'   # Wi-Fi network that the previous Windows was using
+    try {
+        if ($script:Prepared -and $script:Prepared.WifiProfile) {
+            [void][IO.Directory]::CreateDirectory($own)
+            [IO.File]::WriteAllText((Join-Path $own 'prepared.xml'), $script:Prepared.WifiProfile, (New-Object Text.UTF8Encoding($false)))
+            $folders = @($own) + $folders
+        }
+        [void](Initialize-Network -Order $NetworkOrder -EthernetTimeoutSec $EthernetTimeoutSec -WifiTimeoutSec $WifiTimeoutSec -WifiMode $mode -ProfileFolder $folders)
+    } catch { Write-InstallLog -Level WARN -Message "Network setup failed: $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $own -Recurse -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
 }
 
 #region Signature check (this block is identical in Win-Install.ps1 and Manage-ImageSigning.ps1)
@@ -1299,7 +1418,8 @@ function Get-ImageDetail {
     $detail = Get-WindowsImage -ImagePath $Path -Index $index
     if ([string]$detail.InstallationType -eq 'WindowsPE') { Stop-Install -Code 10010 -Message "Index $index is a WinPE image, not a Windows edition." }
     if ([string]$detail.Architecture -notmatch '^(9|x64|amd64)$') { Stop-Install -Code 10010 -Message "Index $index is not 64-bit (x64)." }
-    New-Object psobject -Property @{ Index = $index; Name = [string]$detail.ImageName; Version = [string]$detail.Version; ExpandedSize = [long]$detail.ImageSize }
+    $edition = if ($detail.PSObject.Properties['EditionId']) { [string]$detail.EditionId } else { '' }
+    New-Object psobject -Property @{ Index = $index; Name = [string]$detail.ImageName; Version = [string]$detail.Version; ExpandedSize = [long]$detail.ImageSize; EditionId = $edition }
 }
 
 function Get-SafeUrl {
@@ -1405,7 +1525,7 @@ function Wait-CurlSample {
     $enough = $false
     try {
         while (-not $process.WaitForExit(100)) {
-            if ([IO.File]::Exists($SampleFile) -and (New-Object IO.FileInfo($SampleFile)).Length -ge $SampleByte -and [IO.File]::Exists($HeaderFile)) { $enough = $true; break }
+            if ([IO.File]::Exists($SampleFile) -and (New-Object IO.FileInfo($SampleFile)).Length -ge $SampleByte -and [IO.File]::Exists($HeaderFile) -and (New-Object IO.FileInfo($HeaderFile)).Length -gt 0) { $enough = $true; break }
             if ($watch.Elapsed.TotalSeconds -ge $ImageCheckTimeoutSec) { break }
         }
     } finally {
@@ -1580,26 +1700,29 @@ function Get-NetworkApi {
 function Enable-SmbEncryption {
     # Hardened UNC path: Windows refuses any connection to this server that is not signed and encrypted.
     param([string]$Server)
+    if ($script:Preparing) { return }   # In the running Windows, the flags of Connect-SmbShare are enough and no policy is changed
     [Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths', "\\$Server\*",
         'RequireMutualAuthentication=0, RequireIntegrity=1, RequirePrivacy=1')
 }
 
 function Connect-SmbShare {
     # Returns the Windows error code (0 = connected). The password never becomes text.
-    param([string]$Root, [Management.Automation.PSCredential]$Credential)
+    # SignOnly: only to check an account on a domain controller, where nothing is transferred. IPC$ is not a disk share.
+    param([string]$Root, [Management.Automation.PSCredential]$Credential, [switch]$SignOnly)
     $marshal = [Runtime.InteropServices.Marshal]
     $user = $password = [IntPtr]::Zero
     $remote = $marshal::StringToHGlobalUni($Root)
     $resource = $marshal::AllocHGlobal(16 + 4 * [IntPtr]::Size)   # NETRESOURCE: four numbers and four pointers
     try {
         for ($i = 0; $i -lt 16 + 4 * [IntPtr]::Size; $i++) { $marshal::WriteByte($resource, $i, 0) }
-        $marshal::WriteInt32($resource, 4, 1)                                 # dwType = RESOURCETYPE_DISK
+        $marshal::WriteInt32($resource, 4, $(if ($Root -like '*\IPC$') { 0 } else { 1 }))   # dwType = RESOURCETYPE_ANY or RESOURCETYPE_DISK
         $marshal::WriteIntPtr($resource, 16 + [IntPtr]::Size, $remote)        # lpRemoteName
         if ($Credential) {
             $user = $marshal::StringToHGlobalUni($Credential.UserName)
             $password = $marshal::SecureStringToGlobalAllocUnicode($Credential.Password)
         }
-        $flags = if ($RequireSecureConnection) { 0x4000 -bor 0x8000 } else { 0 }   # CONNECT_REQUIRE_INTEGRITY and CONNECT_REQUIRE_PRIVACY
+        # CONNECT_REQUIRE_INTEGRITY and CONNECT_REQUIRE_PRIVACY
+        $flags = if ($SignOnly) { 0x4000 } elseif ($RequireSecureConnection) { 0x4000 -bor 0x8000 } else { 0 }
         (Get-NetworkApi)::WNetAddConnection2W($resource, $password, $user, $flags)
     } finally {
         $marshal::FreeHGlobal($resource)
@@ -1647,6 +1770,13 @@ function Disconnect-ImageShare {
     $script:SmbShare = @($script:SmbShare | Where-Object { $Name -notcontains $_ })
 }
 
+function Confirm-UncheckedAccount {
+    # Only in the running Windows: it is already connected to that server with another account, so the one for WinPE cannot be checked.
+    param([string]$Server)
+    Write-InstallLog -Level WARN -Message "This Windows is already connected to $Server with another account, so the account for WinPE cannot be checked. To check it, close those connections (net use) and start again."
+    (Read-Choice -Prompt '  1 = continue without checking it, 0 = do not use this server' -Valid '0', '1') -eq '1'
+}
+
 function Connect-ImageShare {
     # Connects to the SMB share. If the server asks for credentials or rejects them, requests them and tries again.
     # Images and signatures can be on different shares. AccessDenied: connected, but the account cannot read the file.
@@ -1658,6 +1788,7 @@ function Connect-ImageShare {
         Disconnect-ImageShare -Name $root, "\\$server\IPC$"
     } elseif ($script:SmbShare -contains $root) { return }
     if ($RequireSecureConnection -and $SmbTransport -eq 'Tcp') { Enable-SmbEncryption -Server $server }
+    if ($script:Preparing -and -not (Get-ServerCredential -Server $server)) { Request-ServerCredential -Server $server -Reason 'WinPE has no signed-in user and needs an account to read this share' }
     # No check of port 445 first: Windows finds servers in more ways than .NET, so only the real connection can tell.
     Write-InstallLog -Message "Connecting to $root (up to a minute or so if the server does not answer)"
     while ($true) {
@@ -1668,9 +1799,10 @@ function Connect-ImageShare {
             Write-InstallLog -Level DEBUG -Message "Connected to $root (transport $SmbTransport, secure $RequireSecureConnection)"
             return
         }
-        $detail = "error ${code}: $((New-Object ComponentModel.Win32Exception($code)).Message)"
+        $detail = Get-ErrorText -Code $code
         # Server or share not found, or no network.
         if (@(2, 3, 51, 53, 54, 55, 59, 64, 67, 121, 1203, 1214, 1231, 1232, 1460) -contains $code) { Stop-Install -Code 10008 -Message "could not connect to $root ($detail)" }
+        if ($code -eq 1219 -and $script:Preparing -and $credential -and ($script:UncheckedServer -contains $server -or (Confirm-UncheckedAccount -Server $server))) { $script:UncheckedServer += $server; return }
         if ($code -eq 1219) { Stop-Install -Code 10008 -Message "could not connect to ${root}: Windows accepts only one account per server. Use one that can read every share of $server" }
         # Without an account, servers reject the connection with many different codes. With one, only these mean that it is not valid.
         $rejected = @(5, 65, 86, 1244, 1272, 1311, 1312, 1326, 1327, 1328, 1329, 1330, 1331, 1385, 1793, 1907, 1909, 2202) -contains $code
@@ -1904,6 +2036,523 @@ function Get-RequiredSpace {
         $needed = [Math]::Max($needed, $expanded + $file)
     }
     $needed + $FreeSpaceMarginGB * 1GB
+}
+#endregion
+
+#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript of unattend.xml)
+function Get-ComputerBinding {
+    # Firmware identifiers, the same in WinPE and in Windows. What is protected on one computer cannot be read on another.
+    $product = Get-CimInstance -ClassName Win32_ComputerSystemProduct
+    ('{0}|{1}' -f $product.UUID, $product.IdentifyingNumber).ToUpperInvariant() -replace '\s', ''
+}
+
+function Get-DerivedKey {
+    param([byte[]]$Key, [string]$Purpose)
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+    try { , $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$Purpose|$(Get-ComputerBinding)")) } finally { $hmac.Dispose() }
+}
+
+function Read-ProtectedFile {
+    # Reverses Write-ProtectedFile. Fails if a file is missing, was changed, or belongs to another computer.
+    param([string]$Directory, [string]$Name)
+    $key = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.key"))
+    $data = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.dat"))
+    if ($key.Length -ne 32 -or $data.Length -lt 64) { throw 'the file is damaged' }
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, (Get-DerivedKey -Key $key -Purpose 'verify'))
+    try { $hash = $hmac.ComputeHash($data, 0, $data.Length - 32) } finally { $hmac.Dispose() }
+    if ([Convert]::ToBase64String($hash) -cne [Convert]::ToBase64String($data, $data.Length - 32, 32)) { throw 'the file was changed or belongs to another computer' }
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = Get-DerivedKey -Key $key -Purpose 'encrypt'
+        $aes.IV = [byte[]]$data[0..15]
+        $decryptor = $aes.CreateDecryptor()
+        [Text.Encoding]::UTF8.GetString($decryptor.TransformFinalBlock($data, 16, $data.Length - 48))
+    } finally { $aes.Dispose() }
+}
+
+function Remove-ProtectedFile {
+    # Overwrites and deletes the key first: without it, the data is useless even if it could be recovered.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Directory, [string]$Name)
+    foreach ($file in (Join-Path $Directory "$Name.key"), (Join-Path $Directory "$Name.dat")) {
+        if (-not [IO.File]::Exists($file)) { continue }
+        $noise = New-Object byte[] ([int](New-Object IO.FileInfo($file)).Length)
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $random.GetBytes($noise) } finally { $random.Dispose() }
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+        try { $stream.Write($noise, 0, $noise.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Delete($file)
+    }
+}
+#endregion
+
+#region Computer name and domain
+function Set-PrivateFolder {
+    # Creates the folder and leaves access only to SYSTEM and the administrators group (by SID: the names depend on the language).
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Path)
+    [void][IO.Directory]::CreateDirectory($Path)
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl -WhatIf:$false -Confirm:$false
+}
+
+function Write-ProtectedFile {
+    # Encrypts a text with AES-256 and signs it with HMAC-SHA256. The key is random, new every time, and combined with the identifiers of this computer.
+    # The key is stored next to the data: this protects against copies and changes, not against an administrator of this same computer.
+    param([string]$Directory, [string]$Name, [string]$Text)
+    Set-PrivateFolder -Path $Directory
+    $key = New-Object byte[] 32
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($key) } finally { $random.Dispose() }
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = Get-DerivedKey -Key $key -Purpose 'encrypt'
+        $aes.GenerateIV()
+        $plain = [Text.Encoding]::UTF8.GetBytes($Text)
+        $encryptor = $aes.CreateEncryptor()
+        $body = [byte[]]($aes.IV + $encryptor.TransformFinalBlock($plain, 0, $plain.Length))
+    } finally { $aes.Dispose() }
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, (Get-DerivedKey -Key $key -Purpose 'verify'))
+    try { $data = [byte[]]($body + $hmac.ComputeHash($body)) } finally { $hmac.Dispose() }
+    [IO.File]::WriteAllBytes((Join-Path $Directory "$Name.key"), $key)
+    [IO.File]::WriteAllBytes((Join-Path $Directory "$Name.dat"), $data)
+}
+
+function New-AccountCredential {
+    # Credential from text that was already decrypted.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$User, [string]$Secret)
+    $secure = New-Object Security.SecureString
+    foreach ($char in $Secret.ToCharArray()) { $secure.AppendChar($char) }
+    New-Object Management.Automation.PSCredential($User, $secure)
+}
+
+function Get-ComputerIdentity {
+    # Serial number and model, from the firmware. Empty serial number if the manufacturer left a filler text.
+    $bios = Get-CimInstance -ClassName Win32_BIOS
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem
+    $serial = ([string]$bios.SerialNumber).Trim()
+    if ($serial -match '^(0+|x+|none|n/a|default string|to be filled by o\.?e\.?m\.?|system serial number|not (specified|applicable|available)|0?123456789\w*)$') { $serial = '' }
+    New-Object psobject -Property @{ Serial = $serial; Model = ('{0} {1}' -f $system.Manufacturer, $system.Model).Trim() }
+}
+
+function Test-ComputerName {
+    # Up to 15 characters: letters, digits, and hyphens, not only digits.
+    param([string]$Name)
+    $Name -match '^(?!\d+$)[A-Za-z0-9]([A-Za-z0-9-]{0,13}[A-Za-z0-9])?$'
+}
+
+function ConvertTo-ComputerName {
+    # Replaces %SERIAL%. Empty if the result is not a valid name.
+    param([string]$Template, [string]$Serial)
+    if ($Template -match '%SERIAL%') {
+        $clean = ($Serial -replace '[^A-Za-z0-9-]', '').Trim('-')
+        $room = 15 - ($Template.Length - '%SERIAL%'.Length)
+        if (-not $clean -or $room -lt 1) { return '' }
+        # The end is what changes from one computer to the next.
+        if ($clean.Length -gt $room) { $clean = $clean.Substring($clean.Length - $room) }
+        $Template = $Template -replace '%SERIAL%', $clean
+    }
+    $name = $Template.Trim('-')
+    if (Test-ComputerName -Name $name) { $name } else { '' }
+}
+
+function Read-ComputerName {
+    # Shows the serial number and asks for the name. Empty = random name.
+    param([psobject]$Identity, [string]$Suggested)
+    Write-Host "`n  COMPUTER NAME" -ForegroundColor Cyan
+    Write-Host ('  Serial number: {0}' -f $(if ($Identity.Serial) { $Identity.Serial } else { '(the firmware does not report one)' })) -ForegroundColor Green
+    Write-Host "  Model:         $($Identity.Model)"
+    $prompt = if ($Suggested) { "  Name (Enter = $Suggested, * = random name)" } else { '  Name (* = random name)' }
+    while ($true) {
+        $answer = ([string](Read-Host $prompt)).Trim()
+        if (-not $answer -and $Suggested) { return $Suggested }
+        if ($answer -eq '*') { return '' }
+        if (Test-ComputerName -Name $answer) { return $answer.ToUpperInvariant() }
+        Write-Host '  Not valid. Use 1 to 15 letters, digits, and hyphens. It cannot be only digits, or start or end with a hyphen.' -ForegroundColor Yellow
+    }
+}
+
+function Resolve-ComputerName {
+    # Name of the new Windows. Empty = the one in the answer file (random in the included one).
+    param([string]$AnswerFile)
+    $ask = $ComputerNameMode -eq 'Prompt' -or ($ComputerNameMode -eq 'Auto' -and $DiskMode -eq 'Menu')
+    if (-not $AnswerFile) {
+        if ($ComputerName -or $ComputerNameMode -eq 'Prompt') { Stop-Install -Code 10002 -Message 'The computer name is applied by the answer file. Set UnattendPath, or leave ComputerName empty and ComputerNameMode in Auto or Off.' }
+        return ''
+    }
+    if (-not $ask -and -not $ComputerName) { return '' }
+    $identity = Get-ComputerIdentity
+    $name = if ($ComputerName) { ConvertTo-ComputerName -Template $ComputerName -Serial $identity.Serial } else { '' }
+    if (-not $ask) {
+        if (-not $name) { Stop-Install -Code 10002 -Message "ComputerName '$ComputerName' does not give a valid name with serial number '$($identity.Serial)'." }
+    } else {
+        if (-not $name) { $name = ConvertTo-ComputerName -Template '%SERIAL%' -Serial $identity.Serial }
+        if (-not $name) { $name = ConvertTo-ComputerName -Template 'PC-%SERIAL%' -Serial $identity.Serial }   # Serial numbers with only digits
+        $name = Read-ComputerName -Identity $identity -Suggested $name
+    }
+    Write-InstallLog -Message "Computer name: $(if ($name) { $name } else { 'random' }) (serial number $($identity.Serial))"
+    $name
+}
+
+function Set-UnattendComputerName {
+    # Writes the name in the copy of the answer file, never in the original.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Path, [string]$Name)
+    $space = 'urn:schemas-microsoft-com:unattend'
+    $document = New-Object Xml.XmlDocument
+    $document.PreserveWhitespace = $true
+    $document.Load($Path)
+    $names = New-Object Xml.XmlNamespaceManager($document.NameTable)
+    $names.AddNamespace('u', $space)
+    $settings = $document.SelectSingleNode("/u:unattend/u:settings[@pass='specialize']", $names)
+    if (-not $settings) {
+        $settings = $document.CreateElement('settings', $space)
+        $settings.SetAttribute('pass', 'specialize')
+        [void]$document.DocumentElement.PrependChild($settings)
+    }
+    $components = @($settings.SelectNodes("u:component[@name='Microsoft-Windows-Shell-Setup']", $names))
+    if ($components.Count -eq 0) {
+        $component = $document.CreateElement('component', $space)
+        foreach ($item in @('name', 'Microsoft-Windows-Shell-Setup'), @('processorArchitecture', 'amd64'), @('publicKeyToken', '31bf3856ad364e35'), @('language', 'neutral'), @('versionScope', 'nonSxS')) {
+            $component.SetAttribute($item[0], $item[1])
+        }
+        $components = @($settings.AppendChild($component))
+    }
+    foreach ($component in $components) {
+        $element = $component.SelectSingleNode('u:ComputerName', $names)
+        if (-not $element) { $element = $component.AppendChild($document.CreateElement('ComputerName', $space)) }
+        $element.InnerText = $Name
+    }
+    $document.Save($Path)
+}
+
+function Test-DomainAnswerFile {
+    # The new Windows joins the domain with DomainScript, which AdminScript starts. An answer file without them cannot do it.
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $document = New-Object Xml.XmlDocument
+    $document.Load($Path)
+    $admin = $document.GetElementsByTagName('AdminScript')
+    $document.GetElementsByTagName('DomainScript').Count -eq 1 -and $admin.Count -eq 1 -and $admin.Item(0).InnerText -match 'Register-DomainJoin'
+}
+
+function Read-DomainName {
+    # Empty = do not join.
+    Write-Host "`n  DOMAIN" -ForegroundColor Cyan
+    $prompt = if ($DomainName) { "  Domain to join (Enter = $DomainName, 0 = do not join)" } else { '  Domain to join, for example corp.example.com (Enter = do not join)' }
+    while ($true) {
+        $answer = ([string](Read-Host $prompt)).Trim().TrimEnd('.')
+        if (-not $answer) { return $DomainName }
+        if ($answer -eq '0') { return '' }
+        if ($answer.Length -le 255 -and $answer -match '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$') { return $answer }
+        Write-Host '  Not valid. Type the DNS name of the domain.' -ForegroundColor Yellow
+    }
+}
+
+function Format-DomainUser {
+    # A name without a domain belongs to the domain that is being joined.
+    param([string]$User, [string]$Domain)
+    if ($User -match '[\\@]') { return $User }
+    if ($Domain -match '\.') { "$User@$Domain" } else { "$Domain\$User" }
+}
+
+function New-DomainCheck {
+    # Result of a check. Valid, Rejected (the domain controller answered no), Unreachable, or Unknown (it could not be decided).
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([ValidateSet('Valid', 'Rejected', 'Unreachable', 'Unknown')] [string]$Status, [string]$Detail = '')
+    New-Object psobject -Property @{ Status = $Status; Detail = $Detail; ExistingAccount = ''; MissingOU = $false }
+}
+
+function ConvertFrom-LdapError {
+    # PowerShell wraps the exception: the one that matters is LdapException.
+    param([Exception]$Exception)
+    while ($Exception.GetType().Name -ne 'LdapException' -and $Exception.InnerException) { $Exception = $Exception.InnerException }
+    if ($Exception.GetType().Name -ne 'LdapException') { return New-DomainCheck -Status Unknown -Detail $Exception.Message }
+    $code = [int]$Exception.ErrorCode
+    if ($code -eq 49) {
+        # The server adds the Windows error in hexadecimal, for example "data 775" = account locked.
+        $detail = if ([string]$Exception.ServerErrorMessage -match '\bdata ([0-9a-fA-F]{1,8})\b') { Get-ErrorText -Code ([Convert]::ToInt32($Matches[1], 16)) } else { 'wrong user name or password' }
+        return New-DomainCheck -Status Rejected -Detail $detail
+    }
+    $status = if (@(52, 81, 85, 91) -contains $code) { 'Unreachable' } else { 'Unknown' }
+    New-DomainCheck -Status $status -Detail "LDAP error ${code}: $($Exception.Message)"
+}
+
+function New-DomainConnection {
+    # LDAP on port 389, signed and encrypted with the session of the account. The password is never sent.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Server, [Management.Automation.PSCredential]$Credential)
+    $connection = New-Object DirectoryServices.Protocols.LdapConnection((New-Object DirectoryServices.Protocols.LdapDirectoryIdentifier($Server, 389)))
+    $connection.Timeout = [TimeSpan]::FromSeconds($DomainCheckTimeoutSec)
+    $connection.AuthType = [DirectoryServices.Protocols.AuthType]::Negotiate
+    $connection.SessionOptions.ProtocolVersion = 3
+    $connection.SessionOptions.Signing = $true
+    $connection.SessionOptions.Sealing = $true
+    $connection.Credential = $Credential.GetNetworkCredential()
+    $connection
+}
+
+function Get-DomainObject {
+    # Attribute of the first object found. Empty if there is none.
+    param([object]$Connection, [string]$Base, [string]$Filter, [string]$Scope, [string]$Attribute)
+    $request = New-Object DirectoryServices.Protocols.SearchRequest($Base, $Filter, [DirectoryServices.Protocols.SearchScope]$Scope, [string[]]@($Attribute))
+    $response = $Connection.SendRequest($request)
+    if ($response.Entries.Count -eq 0) { return '' }
+    $values = $response.Entries[0].Attributes[$Attribute]
+    if ($values) { [string]$values[0] } else { [string]$response.Entries[0].DistinguishedName }
+}
+
+function Test-DomainLdap {
+    # Checks the account and, with it, the organizational unit and whether the computer already has an account.
+    param([string]$Server, [Management.Automation.PSCredential]$Credential, [string]$Name, [string]$OU)
+    try { Add-Type -AssemblyName System.DirectoryServices.Protocols } catch { return New-DomainCheck -Status Unknown -Detail 'this WinPE does not include LDAP' }
+    $connection = $null
+    try {
+        try { $connection = New-DomainConnection -Server $Server -Credential $Credential; $connection.Bind() }
+        catch { return ConvertFrom-LdapError -Exception $_.Exception }
+        $result = New-DomainCheck -Status Valid
+        # The account is valid. A failure from here on does not change that.
+        try {
+            if ($Name) {
+                $root = Get-DomainObject -Connection $connection -Base '' -Filter '(objectClass=*)' -Scope Base -Attribute 'defaultNamingContext'
+                $result.ExistingAccount = Get-DomainObject -Connection $connection -Base $root -Filter "(&(objectCategory=computer)(sAMAccountName=$Name`$))" -Scope Subtree -Attribute 'distinguishedName'
+            }
+            if ($OU) {
+                try { [void](Get-DomainObject -Connection $connection -Base $OU -Filter '(objectClass=*)' -Scope Base -Attribute 'distinguishedName') }
+                catch { if ($_.Exception.InnerException -and [string]$_.Exception.InnerException.Response.ResultCode -eq 'NoSuchObject') { $result.MissingOU = $true } else { throw } }
+            }
+        } catch { Write-InstallLog -Level DEBUG -Message "Domain query: $($_.Exception.Message)" }
+        $result
+    } finally { if ($connection) { $connection.Dispose() } }
+}
+
+function Test-DomainSmb {
+    # Checks the account by connecting to the domain controller as "net use" does. It works in any WinPE.
+    param([string]$Server, [Management.Automation.PSCredential]$Credential)
+    $root = "\\$Server\IPC$"
+    $code = [int](Connect-SmbShare -Root $root -Credential $Credential -SignOnly)
+    $detail = if ($code) { Get-ErrorText -Code $code } else { '' }
+    if ($code -eq 0) { Disconnect-ImageShare -Name $root; return New-DomainCheck -Status Valid }
+    if (@(86, 1326, 1327, 1328, 1329, 1330, 1331, 1793, 1907, 1909, 2202) -contains $code) { return New-DomainCheck -Status Rejected -Detail $detail }
+    if (@(2, 3, 51, 53, 54, 55, 59, 64, 67, 121, 1203, 1214, 1231, 1232, 1311, 1355, 1460) -contains $code) { return New-DomainCheck -Status Unreachable -Detail $detail }
+    New-DomainCheck -Status Unknown -Detail $detail
+}
+
+function Test-DomainAccount {
+    # LDAP first, because it can also check the organizational unit. If it cannot decide, SMB. A rejected account is not tried twice: it could be locked.
+    param([string]$Server, [Management.Automation.PSCredential]$Credential, [string]$Name, [string]$OU)
+    Write-InstallLog -Message "Checking the account with $Server (up to a minute or so if it does not answer)"
+    $ldap = Test-DomainLdap -Server $Server -Credential $Credential -Name $Name -OU $OU
+    Write-InstallLog -Level DEBUG -Message "LDAP: $($ldap.Status). $($ldap.Detail)"
+    if (@('Valid', 'Rejected') -contains $ldap.Status) { return $ldap }
+    $smb = Test-DomainSmb -Server $Server -Credential $Credential
+    Write-InstallLog -Level DEBUG -Message "SMB: $($smb.Status). $($smb.Detail)"
+    $smb
+}
+
+function Request-DomainAccount {
+    # Asks for the account until a domain controller accepts it. Only if the check cannot be completed can it be skipped. Nothing = do not join.
+    param([string]$Domain, [string]$Server, [string]$Name, [string]$OU)
+    while ($true) {
+        Write-Host "`n  ACCOUNT TO JOIN $Domain" -ForegroundColor Cyan
+        $user = ''; $password = $null
+        try {
+            $user = ([string](Read-Host '  User (name, DOMAIN\user, or user@domain; Enter = do not join)')).Trim()
+            if ($user) { $password = Read-Host '  Password' -AsSecureString }
+        } catch { Write-InstallLog -Level WARN -Message "The domain account cannot be requested: $($_.Exception.Message)"; $user = '' }
+        if (-not $user) { return }
+        # Without a password, a domain controller accepts any name as an anonymous session.
+        if (-not $password -or $password.Length -eq 0) { Write-Host '  The password cannot be empty.' -ForegroundColor Yellow; continue }
+        $credential = New-Object Management.Automation.PSCredential((Format-DomainUser -User $user -Domain $Domain), $password)
+        $again = $true
+        while ($again) {
+            $again = $false
+            $check = Test-DomainAccount -Server $Server -Credential $credential -Name $Name -OU $OU
+            if ($check.Status -eq 'Valid') {
+                Write-InstallLog -Level OK -Message "The domain accepted the account $($credential.UserName)."
+                if ($check.MissingOU) { Stop-Install -Code 10023 -Message "DomainOU does not exist in ${Domain}, or $($credential.UserName) cannot see it: $OU" }
+                if ($check.ExistingAccount) {
+                    Write-InstallLog -Level WARN -Message ("The domain already has an account for this name: $($check.ExistingAccount). The join will reuse it, " +
+                        'but Windows allows that only to its creator or to the owners allowed by policy (error 2732). Otherwise, delete it first or choose another name.')
+                }
+                return New-Object psobject -Property @{ Credential = $credential; Checked = $true }
+            }
+            if ($check.Status -eq 'Rejected') {
+                Write-InstallLog -Level WARN -Message "The domain rejected the account $($credential.UserName): $($check.Detail). Several failed attempts can lock it."
+                break
+            }
+            Write-InstallLog -Level WARN -Message "The account could not be checked. $(if ($check.Status -eq 'Unreachable') { 'No domain controller answered' } else { 'The answer was not conclusive' }) ($($check.Detail))."
+            Write-Host '    1. Check again'
+            Write-Host '    2. Enter another account'
+            Write-Host '    3. Continue WITHOUT checking the account' -ForegroundColor Yellow
+            Write-Host '    0. Do not join the domain'
+            switch (Read-Choice -Prompt '  Option' -Valid '0', '1', '2', '3') {
+                '0' { return }
+                '1' { $again = $true }
+                '3' {
+                    Write-InstallLog -Level WARN -Message "Continuing without checking $($credential.UserName). If it is not valid, the computer will not join the domain."
+                    return New-Object psobject -Property @{ Credential = $credential; Checked = $false }
+                }
+            }
+        }
+    }
+}
+
+function Resolve-DomainJoin {
+    # Domain, account, and options of the join. Nothing = the computer stays in a workgroup. Runs before the disk is touched.
+    param([psobject]$Media, [string]$AnswerFile, [string]$Name)
+    if ($DomainJoinMode -eq 'Off') { return }
+    $ask = $DiskMode -eq 'Menu'
+    if (-not $ask -and -not $DomainName) { return }
+    if (-not (Test-DomainAnswerFile -Path $AnswerFile)) {
+        if ($DomainName) { Stop-Install -Code 10023 -Message 'To join a domain, the answer file must include AdminScript and DomainScript, as the included unattend.xml does.' }
+        Write-InstallLog -Message 'The answer file cannot join a domain: not asking for one.'
+        return
+    }
+    $domain = if ($ask) { Read-DomainName } else { $DomainName }
+    if (-not $domain) { Write-InstallLog -Message 'The computer will not join a domain.'; return }
+    # These two settings belong to the configured domain. They mean nothing in another one.
+    $configured = $domain -eq $DomainName
+    $join = New-Object psobject -Property @{
+        Domain = $domain; OU = $(if ($configured) { $DomainOU } else { '' }); Controller = $(if ($configured) { $DomainController } else { '' }); Credential = $null; Checked = $false
+    }
+    if ($script:Prepared -and $script:Prepared.DomainCredential -and $script:Prepared.DomainName -eq $domain) {
+        $join.Credential = $script:Prepared.DomainCredential
+        Write-InstallLog -Message "The computer will join $domain with the account that was prepared ($($join.Credential.UserName))."
+        return $join
+    }
+    Connect-InstallNetwork -Media $Media
+    $account = Request-DomainAccount -Domain $domain -Server $(if ($join.Controller) { $join.Controller } else { $domain }) -Name $Name -OU $join.OU
+    if (-not $account) {
+        if (-not $ask) { Stop-Install -Code 10023 -Message "No account was entered to join $domain. No disk was modified." }
+        Write-InstallLog -Level WARN -Message 'No domain account was entered: the computer will not join a domain.'
+        return
+    }
+    $join.Credential = $account.Credential
+    $join.Checked = $account.Checked
+    if (-not $Name) { Write-InstallLog -Level WARN -Message 'The computer will join the domain with the name in the answer file, or a random one.' }
+    $join
+}
+
+function Test-HomeEdition {
+    # Editions that cannot join an Active Directory domain.
+    param([string]$EditionId)
+    $EditionId -match '^(Core|Cloud)'
+}
+
+function Assert-DomainEdition {
+    # The editions of a URL image are known only after downloading it: Install-DomainJoin checks them.
+    param([object[]]$Source)
+    foreach ($item in $Source) {
+        if ($item.Detail -and (Test-HomeEdition -EditionId $item.Detail.EditionId)) { Stop-Install -Code 10010 -Message "$($item.Detail.Name) cannot join a domain. Choose another edition, or do not join. No disk was modified." }
+    }
+}
+
+function Install-DomainJoin {
+    # Leaves the account in the new Windows, protected, for DomainScript. A failure here does not cancel an installation that is otherwise complete.
+    param([psobject]$Join, [string]$Name, [string]$EditionId, [string]$WindowsLetter)
+    if (Test-HomeEdition -EditionId $EditionId) { Write-InstallLog -Level WARN -Message "The installed edition ($EditionId) cannot join a domain. The computer stays in a workgroup."; return }
+    $directory = "${WindowsLetter}:\Windows\Win-Install"
+    try {
+        $data = @{
+            Domain = $Join.Domain; OU = $Join.OU; Controller = $Join.Controller; ComputerName = $Name; RetryHours = $DomainJoinRetryHours
+            User = $Join.Credential.UserName; Password = $Join.Credential.GetNetworkCredential().Password; Created = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        }
+        Write-ProtectedFile -Directory $directory -Name 'domain' -Text (ConvertTo-Json -InputObject $data -Compress)
+        Write-InstallLog -Level OK -Message "The new Windows will join $($Join.Domain) after the first boot."
+    } catch {
+        Write-InstallLog -Level ERROR -Message "The domain join could not be prepared, and must be done by hand: $($_.Exception.Message)"
+        try { Remove-ProtectedFile -Directory $directory -Name 'domain' } catch { Write-InstallLog -Level DEBUG -Message $_.Exception.Message }
+    }
+}
+#endregion
+
+#region Prepared reinstallation (written by Start-WinReinstall.ps1)
+function Get-PreparedDirectory {
+    param([string]$Letter)
+    "${Letter}:\$($script:PreparedFolder)"
+}
+
+function Get-PreparedScriptDirectory {
+    # Where WinPE looks for the scripts (InstallScriptPath of New-CustomWinPE.ps1).
+    param([string]$Letter)
+    "${Letter}:\scripts"
+}
+
+function ConvertFrom-PreparedText {
+    # Answers of Start-WinReinstall.ps1. Fails if their format is unknown or they are too old.
+    param([string]$Text, [string]$Letter)
+    $data = $Text | ConvertFrom-Json
+    if ([int]$data.Version -ne 1) { throw 'its format is unknown' }
+    # Both dates are the clock of the computer without a time zone, because WinPE does not know the time zone.
+    $created = [datetime]::ParseExact([string]$data.Created, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $hours = [Math]::Abs(((Get-Date) - $created).TotalHours)
+    if ($hours -gt $PreparedMaxAgeHours) { throw ('it was made {0:N0} hours ago and is valid for {1}' -f $hours, $PreparedMaxAgeHours) }
+    $setting = @{}
+    foreach ($property in $data.Setting.PSObject.Properties) { $setting[$property.Name] = $property.Value }
+    $server = @{}
+    foreach ($item in @($data.ServerCredential | Where-Object { $_ })) { $server[[string]$item.Server] = New-AccountCredential -User $item.User -Secret $item.Password }
+    New-Object psobject -Property @{
+        Letter = $Letter; Created = [string]$data.Created; Setting = $setting; Disk = $data.Disk; ServerCredential = $server; WifiProfile = [string]$data.WifiProfile
+        DomainName = [string]$setting['DomainName']; DomainCredential = $(if ($data.DomainCredential) { New-AccountCredential -User $data.DomainCredential.User -Secret $data.DomainCredential.Password })
+    }
+}
+
+function Find-PreparedInstall {
+    # Looks for the prepared answers on the disks of this computer. What cannot be read, or is not for this computer, is ignored.
+    foreach ($logical in @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 3 })) {
+        $letter = ([string]$logical.DeviceID).TrimEnd(':')
+        if (-not (Test-VolumeFile -Letter $letter -Path "\$($script:PreparedFolder)\install.dat")) { continue }
+        try { return ConvertFrom-PreparedText -Text (Read-ProtectedFile -Directory (Get-PreparedDirectory -Letter $letter) -Name 'install') -Letter $letter }
+        catch { Write-InstallLog -Level WARN -Message "The prepared reinstallation on ${letter}: is ignored: $($_.Exception.Message)." }
+    }
+}
+
+function Get-PreparedPlan {
+    # The disk is recognized by its GPT identifier and size, and the partition by its own identifier: the numbers can change from Windows to WinPE.
+    param([object[]]$Inventory)
+    $wanted = $script:Prepared.Disk
+    $found = @(Get-Disk | Where-Object { [string]$_.Guid -eq [string]$wanted.Guid -and [long]$_.Size -eq [long]$wanted.Size })
+    if ($found.Count -ne 1) { Stop-Install -Code 10024 -Message "The disk chosen in the previous Windows was found $($found.Count) times. No disk was modified. To choose it by hand, run the script with -IgnorePrepared -DiskMode Menu." }
+    $target = $Inventory | Where-Object { $_.Number -eq [int]$found[0].Number } | Select-Object -First 1
+    if ($target.Reason) { Stop-Install -Code 10005 -Message "Disk $($target.Number) cannot be used: $($target.Reason)." }
+    if ($DiskMode -eq 'Format') { return New-Object psobject -Property @{ Action = 'Format'; Disk = $target; Partition = $null; ReserveMB = (Get-ReserveMB -Disk $target -Enabled ([bool]$SsdOverprovision)) } }
+
+    $partition = @(Get-Partition -DiskNumber $target.Number | Where-Object { [string]$_.Guid -eq [string]$wanted.PartitionGuid })
+    $info = if ($partition.Count -eq 1) { Get-PartitionInfo -Number $target.Number | Where-Object { $_.Number -eq [int]$partition[0].PartitionNumber } }
+    if ($info -and $info.Locked) { Stop-Install -Code 10017 -Message 'The volume is locked by BitLocker. Run the script with -IgnorePrepared -DiskMode Menu to enter the recovery key.' }
+    if (-not $info -or -not $info.HasWindows) { Stop-Install -Code 10024 -Message 'The Windows partition chosen in the previous Windows was not found. No disk was modified.' }
+    New-Object psobject -Property @{ Action = 'WindowsOld'; Disk = $target; Partition = $info; ReserveMB = 0 }
+}
+
+function Remove-PreparedBoot {
+    # Deletes the local copy of WinPE and of the scripts, and its boot entries. After a full format there is nothing left to delete.
+    # SystemLetter: drive of the EFI partition. Empty = the boot configuration of the running Windows.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Letter, [string]$SystemLetter = '')
+    $directory = Get-PreparedDirectory -Letter $Letter
+    if (-not [IO.Directory]::Exists($directory)) { return }
+    try {
+        Remove-ProtectedFile -Directory $directory -Name 'install'
+        $file = Join-Path $directory 'boot.json'
+        $boot = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) | ConvertFrom-Json } else { $null }
+        $store = @(if ($SystemLetter) { '/store', "${SystemLetter}:\EFI\Microsoft\Boot\BCD" })
+        foreach ($entry in @(if ($boot) { $boot.Entry })) {
+            if ($entry) { [void](Invoke-Tool -FilePath (Join-Path $env:SystemRoot 'System32\bcdedit.exe') -ArgumentList ($store + @('/delete', [string]$entry, '/cleanup'))) }
+        }
+        # Only the folder that Start-WinReinstall.ps1 created, which has its mark.
+        $scripts = Get-PreparedScriptDirectory -Letter $Letter
+        if ([IO.File]::Exists((Join-Path $scripts 'Win-Install.staged'))) { Clear-ReadOnly -Path $scripts; [IO.Directory]::Delete($scripts, $true) }
+        Clear-ReadOnly -Path $directory
+        [IO.Directory]::Delete($directory, $true)
+        Write-InstallLog -Message 'Temporary copy of WinPE deleted from the disk.'
+    } catch { Write-InstallLog -Level WARN -Message "The temporary files of the reinstallation could not be deleted from ${Letter}: ($($_.Exception.Message)). They can be deleted by hand." }
 }
 #endregion
 
@@ -2163,6 +2812,7 @@ function Show-InstallMenu {
 #region Installation
 function Get-UnattendedPlan {
     param([object[]]$Inventory)
+    if ($script:Prepared) { return Get-PreparedPlan -Inventory $Inventory }
     Assert-TargetAvailable -Inventory $Inventory
     $windows = @{}
     foreach ($disk in @($Inventory | Where-Object { -not $_.Reason })) {
@@ -2376,7 +3026,7 @@ try {
     elseif (-not (Test-Path -LiteralPath $ConfigPath)) { Stop-Install -Code 10002 -Message "$ConfigPath does not exist." }
     $settings = @{}
     if (Test-Path -LiteralPath $ConfigPath) {
-        $excluded = @([Management.Automation.PSCmdlet]::CommonParameters) + @([Management.Automation.PSCmdlet]::OptionalCommonParameters) + @('ConfigPath', 'NewCredential')
+        $excluded = @([Management.Automation.PSCmdlet]::CommonParameters) + @([Management.Automation.PSCmdlet]::OptionalCommonParameters) + @('ConfigPath', 'NewCredential', 'IgnorePrepared')
         $allowed = @($MyInvocation.MyCommand.Parameters.Keys | Where-Object { $excluded -notcontains $_ })
         $settings = Import-InstallConfig -Path $ConfigPath -AllowedName $allowed
         foreach ($name in @($settings.Keys)) {
@@ -2402,6 +3052,22 @@ try {
     if (-not (Test-Path -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT')) {
         Stop-Install -Code 10001 -Message 'This script only works inside WinPE. Outside WinPE, use only -NewCredential.'
     }
+
+    # --- Answers prepared from the previous Windows ---
+    if (-not $IgnorePrepared) { $script:Prepared = Find-PreparedInstall }
+    if ($script:Prepared) {
+        Write-InstallLog -Level OK -Message "Prepared reinstallation found on $($script:Prepared.Letter): (made on $($script:Prepared.Created)). Its answers are used."
+        foreach ($name in @($script:Prepared.Setting.Keys)) {
+            if ($PSBoundParameters.ContainsKey($name)) { continue }
+            try { Set-Variable -Name $name -Value $script:Prepared.Setting[$name] -WhatIf:$false -Confirm:$false }
+            catch { Stop-Install -Code 10024 -Message "Invalid value for $name in the prepared reinstallation: $($_.Exception.Message)" }
+        }
+        foreach ($name in @($script:Prepared.ServerCredential.Keys)) { $script:ServerCredential[$name] = $script:Prepared.ServerCredential[$name] }
+        Set-StagedDisk -Letter $script:Prepared.Letter
+    }
+    # Without valid answers, only a person in front of the menu can choose that disk.
+    elseif ($DiskMode -eq 'Menu') { Set-StagedDisk }
+
     if (-not $UnattendPath -and -not $PSBoundParameters.ContainsKey('UnattendPath') -and -not $settings.ContainsKey('UnattendPath')) {
         $UnattendPath = Get-DefaultUnattend -ScriptDirectory $PSScriptRoot
     }
@@ -2469,16 +3135,24 @@ try {
             Assert-UnattendFile -Path $unattendFile
             # Copy in RAM, in case the media is removed while the image downloads.
             $copy = Join-Path $env:TEMP 'Win-Install-unattend.xml'
-            if ($unattendFile -ne $copy) { [IO.File]::Copy($unattendFile, $copy, $true) }
+            if ($unattendFile -ne $copy) {
+                if ([IO.File]::Exists($copy)) { Clear-ReadOnly -Path $copy }
+                [IO.File]::Copy($unattendFile, $copy, $true)
+                Clear-ReadOnly -Path $copy
+            }
             $unattendFile = $copy
         }
         elseif ($UnattendPath -notmatch '^[\\/]' -or $media.Letter.Count -gt 0) { Stop-Install -Code 10002 -Message "Answer file not found: $UnattendPath" }
         else { Write-InstallLog -Level WARN -Message 'Without the media there is no answer file: first boot will ask the usual questions.' }
     }
 
-    # --- Image and plan: no changes yet (except what the user does in the manual menu) ---
+    # --- Image, name, domain, and plan: no changes yet (except what the user does in the manual menu) ---
     $sources = @(Resolve-ImageSource -Media $media)
     $required = Get-RequiredSpace -Source $sources
+    $newName = Resolve-ComputerName -AnswerFile $unattendFile
+    $domain = Resolve-DomainJoin -Media $media -AnswerFile $unattendFile -Name $newName
+    if ($domain) { Assert-DomainEdition -Source $sources }
+    if ($newName) { Set-UnattendComputerName -Path $unattendFile -Name $newName }
     $plan = if ($DiskMode -eq 'Menu') { Show-InstallMenu -Inventory $inventory } else { Get-UnattendedPlan -Inventory $inventory }
     Assert-PlanFeasible -Plan $plan -RequiredBytes $required
 
@@ -2489,11 +3163,16 @@ try {
     }
     $summary = '{0}, SSD reserve {1:N0} GB, and install from {2}' -f $what, ($plan.ReserveMB / 1024), $sources[0].Type
     $targetText = 'disk {0}: {1} ({2:N0} GB)' -f $plan.Disk.Number, $plan.Disk.Name, ($plan.Disk.Size / 1GB)
+    $identityText = 'Computer name: {0}. Domain: {1}' -f $(if ($newName) { $newName } else { 'the one in the answer file, or random' }), $(if ($domain) { $domain.Domain } else { 'none' })
     if ($SsdOverprovision -and -not $plan.ReserveMB -and $plan.Action -ne 'Partition') { Write-InstallLog -Message 'No SSD reserve is left: the disk is not an SSD, or the existing partitioning is kept.' }
-    if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary"; return }
+    if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary. $identityText"; return }
     Write-InstallLog -Message "Target: $targetText"
     Write-InstallLog -Message "Action: $summary"
-    if ($DiskMode -ne 'Menu' -and -not (Wait-Countdown -Seconds $CountdownSec)) { Stop-Install -Code 10018 -Message 'Canceled by the user. No disk was modified.' }
+    Write-InstallLog -Message $identityText
+    $confirmed = $DiskMode -eq 'Menu' -or (Wait-Countdown -Seconds $CountdownSec)
+    # The prepared answers are valid only once, also if the installation is canceled here.
+    if ($script:Prepared) { Remove-ProtectedFile -Directory (Get-PreparedDirectory -Letter $script:Prepared.Letter) -Name 'install' }
+    if (-not $confirmed) { Stop-Install -Code 10018 -Message 'Canceled by the user. No disk was modified.' }
 
     # --- The disk is modified from here on ---
     $target = Initialize-Target -Plan $plan
@@ -2508,10 +3187,12 @@ try {
     Write-InstallLog -Message "Applying $($image.Detail.Name) $($image.Detail.Version) (index $($image.Detail.Index))"
     Install-WindowsImage -ImageFile $image.Path -Index $image.Detail.Index -Letter $target.Windows -ScratchDirectory "$workDirectory\scratch"
     if ($unattendFile) { Install-UnattendFile -Path $unattendFile -WindowsLetter $target.Windows }
+    if ($domain) { Install-DomainJoin -Join $domain -Name $newName -EditionId $image.Detail.EditionId -WindowsLetter $target.Windows }
     Write-InstallLog -Message 'Configuring boot'
     Install-BootFile -WindowsLetter $target.Windows -SystemLetter $target.System
     $script:OldState = $null   # New Windows ready: no longer undone
     $finishedLetter = $target.Windows
+    if ($script:Prepared) { Remove-PreparedBoot -Letter $target.Windows -SystemLetter $target.System }
     if ($target.Recovery) { Install-RecoveryImage -WindowsLetter $target.Windows -RecoveryLetter $target.Recovery }
     [void][IO.Directory]::CreateDirectory("$($target.Windows):\Windows\Panther")
     [IO.File]::WriteAllText("$($target.Windows):\Windows\Panther\Win-Install.done", (Get-Date -Format 's'))

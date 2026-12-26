@@ -52,6 +52,20 @@
   "_UnattendPath": "Answer file. Name only = next to the script; with a leading / = on the media. Empty = install without it and answer the first boot questions.",
   "UnattendPath": "unattend.xml",
 
+  "_ComputerName": "Name of the new Windows, up to 15 characters. %SERIAL% = serial number, for example PC-%SERIAL%. When the name is requested, this is the suggested one. Empty = the serial number is suggested or, without questions, a random name.",
+  "ComputerName": "",
+  "_ComputerNameMode": "Auto = ask with DiskMode Menu; Format and WindowsOld use ComputerName without asking | Prompt = always ask | Off = never ask",
+  "ComputerNameMode": "Auto",
+
+  "_DomainJoinMode": "Auto = with DiskMode Menu, ask for the domain (DomainName is the suggested one); Format and WindowsOld join only if DomainName is set | Off = never join",
+  "DomainJoinMode": "Auto",
+  "_Domain": "DomainName: DNS name, for example corp.example.com. DomainOU: for example OU=Laptops,DC=corp,DC=example,DC=com; empty = the default one. DomainController: full DNS name; empty = found through DNS. The account is always typed on the screen: never write it here.",
+  "DomainName": "",
+  "DomainOU": "",
+  "DomainController": "",
+  "_DomainJoinRetryHours": "The new Windows keeps trying to join until a domain controller answers. After these hours it stops and deletes the account.",
+  "DomainJoinRetryHours": 72,
+
   "_NetworkOrder": "Order in which the connections are tried: Ethernet, Wifi. One that is not listed is not tried.",
   "NetworkOrder": ["Ethernet", "Wifi"],
   "_WifiMode": "Prompt = profiles, then a menu (only with DiskMode Menu) | ProfileOnly = profiles only | Off = no Wi-Fi",
@@ -64,5 +78,8 @@
   "RestartDelaySec": 3,
 
   "CountdownSec": 10,
-  "ReinstallGuardHours": 12
+  "ReinstallGuardHours": 12,
+
+  "_PreparedMaxAgeHours": "Start-WinReinstall.ps1: a prepared reinstallation older than this is ignored.",
+  "PreparedMaxAgeHours": 24
 }
