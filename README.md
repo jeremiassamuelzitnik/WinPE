@@ -1,4 +1,4 @@
-Win-Install 1.7.2 - Windows 10/11 installation from WinPE
+Win-Install 1.0.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -8,6 +8,8 @@ Docs\      Implementation and test guide
 Builder\   New-CustomWinPE.ps1 - builds the bootable ISO or USB drive
 Signing\   Manage-ImageSigning.ps1 - creates keys and signs images
 Media\     Copy the "scripts" folder to the root of the installation media
+           Win-Install.ps1        - runs in WinPE and installs Windows
+           Start-WinReinstall.ps1 - runs in the Windows to be replaced
 Tests\     Automated tests (Pester 4.10.1)
 
 Quick path
@@ -17,18 +19,29 @@ Quick path
 4. If the image comes from an HTTPS server with your own CA or a self-signed
    certificate, copy that certificate to Media\scripts\certs.
 5. Copy Media\scripts to the root of the media.
-6. Follow the tests in section 8 of the guide.
+6. Follow the tests in section 10 of the guide.
 
-Fixed in 1.7.2
-- An SMB server could be skipped with "does not respond within 8 s", without
-  asking for credentials, although "net use" could reach it. The script now
-  always tries the real connection. Version 1.7.1 did not fix this completely.
+What it does
+- Installs from a menu or unattended, with the image on the media, on an HTTPS
+  server, or on an SMB share. Checks the signature or the hash of the image.
+- Computer name: the menu shows the serial number and suggests a name.
+  In unattended mode, use ComputerName, for example "PC-%SERIAL%".
+- Domain join: the technician types the account, and it is checked with a
+  domain controller before any disk is modified. The check can be skipped only
+  if it cannot be completed. The new Windows joins after the first boot.
+- The domain account is stored only on the target disk, encrypted, and is
+  deleted after the join. It can still be recovered by whoever has the disk
+  before that: use an account that can only join computers.
+- Start-WinReinstall.ps1 asks and checks everything from the running Windows,
+  and restarts into an unattended installation. To undo it: -Cancel.
+  Put WinPE-Custom.iso next to the scripts, or extracted in a subfolder: it is
+  mounted automatically. If it is not found, the script asks for its path.
+- If the web server does not support partial downloads, that script cannot list
+  the editions: it warns and asks for the index, without checking it.
 
-New in 1.7.0
-- WinPE asks for the user name and password if the web server or the share
-  requires them, also in unattended mode.
-- Only secure connections are accepted by default: HTTPS with a valid
-  certificate, and encrypted SMB. To change it: RequireSecureConnection.
+The automated tests pass, but no complete installation has been validated yet
+on real computers or with a real domain. Complete the tests in the guide before
+production use.
 
 Never copy the private signing key, or the private key of a server certificate,
-to the installation media.
+to the installation media. Never write the domain account in any file.
