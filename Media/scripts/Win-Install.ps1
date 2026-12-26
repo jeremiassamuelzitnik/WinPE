@@ -28,7 +28,7 @@
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 1.7.0 (2026-12-25)
+    Version     : 1.7.2 (2026-12-26)
     Author      : <fill in>
 
     Exit codes:
@@ -221,7 +221,7 @@ param(
 
     [ValidateRange(1, 50)] [int]$DownloadRetry = 5,
     [ValidateRange(5, 300)] [int]$ConnectTimeoutSec = 30,
-    # Maximum time to check that the image is available at the URL or SMB path, per source.
+    # Maximum time to check that the image is available at the URL. SMB uses the time limits of Windows.
     [ValidateRange(3, 60)] [int]$ImageCheckTimeoutSec = 8,
 
     # Root folders that belong to Windows and go to Windows.old. Everything else stays where it is.
@@ -1418,18 +1418,6 @@ function Wait-CurlSample {
     New-Object psobject -Property @{ ExitCode = $code; Output = $output }
 }
 
-function Test-SmbServer {
-    # Port 445 with a time limit: Test-Path against a powered-off computer can block for much longer.
-    param([string]$Path)
-    if ($SmbTransport -eq 'Quic') { return $true }   # UDP: it can only be checked by connecting
-    if ($Path -notmatch '^\\\\([^\\]+)\\') { return $false }
-    $client = New-Object Net.Sockets.TcpClient
-    try {
-        $task = $client.ConnectAsync($Matches[1], 445)
-        $task.Wait($ImageCheckTimeoutSec * 1000) -and $client.Connected
-    } catch { $false } finally { $client.Close() }
-}
-
 function Test-UrlImage {
     # Requests only the first bytes: checks access, credentials, and that it is a WIM. Returns the size (0 = unknown).
     param([string]$Url)
@@ -1487,7 +1475,13 @@ function Get-UrlFolderImage {
             'silent', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 5000000',
             "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
         if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $page)) {
-            Stop-Install -Code 10008 -Message "could not list the folder (curl $($result.ExitCode)). The server must allow directory listing"
+            $reason = switch ($result.ExitCode) {
+                6 { "the name $($folder.Uri.Host) could not be resolved (curl 6). Check the name and the DNS" }
+                7 { "$($folder.Uri.Host) refused the connection or cannot be reached (curl 7)" }
+                28 { "$($folder.Uri.Host) did not answer in time (curl 28)" }
+                default { "could not list the folder (curl $($result.ExitCode)). The server must allow directory listing" }
+            }
+            Stop-Install -Code 10008 -Message $reason
         }
         # Links are relative to the final address, in case of redirects.
         $base = Get-FinalUrl -Url $folder.Uri -HeaderFile $header
@@ -1664,6 +1658,8 @@ function Connect-ImageShare {
         Disconnect-ImageShare -Name $root, "\\$server\IPC$"
     } elseif ($script:SmbShare -contains $root) { return }
     if ($RequireSecureConnection -and $SmbTransport -eq 'Tcp') { Enable-SmbEncryption -Server $server }
+    # No check of port 445 first: Windows finds servers in more ways than .NET, so only the real connection can tell.
+    Write-InstallLog -Message "Connecting to $root (up to a minute or so if the server does not answer)"
     while ($true) {
         $credential = Get-ServerCredential -Server $server
         $code = [int]$(if ($SmbTransport -eq 'Quic') { Connect-QuicShare -Root $root -Credential $credential } else { Connect-SmbShare -Root $root -Credential $credential })
@@ -1757,7 +1753,6 @@ function Get-SignatureText {
     $location = Get-SignatureLocation -Name $Name -ImageLocation $ImageLocation
     if ($location -match '^https?://') { return (Get-UrlText -Url $location) }
     if ($location -match '^\\\\') {
-        if (-not (Test-SmbServer -Path $location)) { throw "the signature server does not respond within $ImageCheckTimeoutSec s" }
         Connect-ImageShare -Path $location
         while (Test-SmbDenied -Path $location) { Connect-ImageShare -Path $location -AccessDenied }
         $candidates = @($location)
@@ -1806,7 +1801,6 @@ function Resolve-MediaImage {
 function Resolve-SmbImage {
     # Image on a network share: Name, Location, and Size.
     param([string]$Path, [string]$Preferred = '')
-    if (-not (Test-SmbServer -Path $Path)) { Stop-Install -Code 10008 -Message "the server does not respond within $ImageCheckTimeoutSec s" }
     Connect-ImageShare -Path $Path
     while (Test-SmbDenied -Path $Path) { Connect-ImageShare -Path $Path -AccessDenied }
     if (Test-Path -LiteralPath $Path -PathType Container) { return Select-ImageFile -File @(Get-DirectoryImage -Path $Path) -Origin $Path -Preferred $Preferred }

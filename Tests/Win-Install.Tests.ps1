@@ -26,7 +26,6 @@ Describe 'Win-Install.ps1' {
         }
         Mock Write-InstallLog { }
         Mock Write-Host { }
-        Mock Test-SmbServer { $true }
         Mock Get-PhysicalDisk { }
         Mock Get-BootSourceLetter { }
         Mock Connect-InstallNetwork { }
@@ -537,12 +536,6 @@ Describe 'Quick check and working directory' {
         . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
         Mock Write-InstallLog { }
     }
-    It 'unresponsive SMB server: skipped within the limit' {
-        $ImageCheckTimeoutSec = 3
-        $watch = [Diagnostics.Stopwatch]::StartNew()
-        Test-SmbServer -Path '\\192.0.2.1\share\a.wim' | Should -Be $false
-        $watch.Elapsed.TotalSeconds | Should -BeLessThan 5
-    }
     It 'the process leaves the script disk before preparing the target' {
         $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1'))
         $change = $text.IndexOf('[Environment]::CurrentDirectory = $env:TEMP')
@@ -850,7 +843,6 @@ DaCW5H4GtTiXr4LmmSknviA=
         }
         It 'asks for another account if the current one cannot read the file' {
             $script:Denied = $true
-            Mock Test-SmbServer { $true }
             Mock Test-SmbDenied { $script:Denied; $script:Denied = $false }
             Mock Test-Path { $PathType -eq 'Leaf' }
             Mock Get-Item { New-Object psobject -Property @{ Length = 5 } }
@@ -860,13 +852,26 @@ DaCW5H4GtTiXr4LmmSknviA=
             $script:Asked | Should -Be 1
             $script:Closed | Should -Contain '\\s\r'
         }
-        It 'Quic: uses "net use" and does not check port 445' {
+        It 'asks for credentials even if the name does not resolve or port 445 does not answer .NET: <Server>' -TestCases @(@{ Server = '192.0.2.1' }, @{ Server = 'missing.invalid' }) {
+            param($Server)
+            Mock Test-SmbDenied { $false }
+            Mock Test-Path { $PathType -eq 'Leaf' }
+            Mock Get-Item { New-Object psobject -Property @{ Length = 5 } }
+            New-Answer 'good'
+            (Resolve-SmbImage -Path "\\$Server\r\a.wim").Name | Should -Be 'a.wim'
+            $script:Asked | Should -Be 1
+        }
+        It 'Quic: uses "net use"' {
             $SmbTransport = 'Quic'
             Mock Connect-QuicShare { 0 }
-            Test-SmbServer -Path '\\192.0.2.1\r\a.wim' | Should -Be $true
             Connect-ImageShare -Path '\\s\r\a.wim'
             Assert-MockCalled Connect-QuicShare -Times 1 -Exactly -Scope It
             Assert-MockCalled Connect-SmbShare -Times 0 -Exactly -Scope It
+        }
+        It 'web folder, curl <Code>: the message explains the cause' -TestCases @(@{ Code = 6; Text = 'could not be resolved' }, @{ Code = 7; Text = 'refused' }, @{ Code = 28; Text = 'in time' }, @{ Code = 22; Text = 'directory listing' }) {
+            param($Code, $Text)
+            Mock Invoke-Curl { New-Object psobject -Property @{ ExitCode = $Code; Output = @() } }
+            { Get-UrlFolderImage -Url 'https://s/images/' } | Should -Throw $Text
         }
         It 'the Windows functions can be defined without the C# compiler' {
             @((Get-NetworkApi).GetMethods() | Where-Object { $_.Name -like 'WNet*' }).Count | Should -Be 2

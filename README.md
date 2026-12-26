@@ -1,4 +1,4 @@
-Win-Install 1.7.0 - Windows 10/11 installation from WinPE
+Win-Install 1.7.2 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -18,6 +18,11 @@ Quick path
    certificate, copy that certificate to Media\scripts\certs.
 5. Copy Media\scripts to the root of the media.
 6. Follow the tests in section 8 of the guide.
+
+Fixed in 1.7.2
+- An SMB server could be skipped with "does not respond within 8 s", without
+  asking for credentials, although "net use" could reach it. The script now
+  always tries the real connection. Version 1.7.1 did not fix this completely.
 
 New in 1.7.0
 - WinPE asks for the user name and password if the web server or the share
