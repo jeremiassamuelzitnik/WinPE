@@ -1481,11 +1481,297 @@ Describe 'Prepared reinstallation in WinPE' {
     }
 }
 
+Describe 'Image left on the disk by Start-WinReinstall.ps1' {
+    BeforeAll {
+        foreach ($name in 'Get-Disk', 'Get-Partition', 'Get-CimInstance', 'Add-PartitionAccessPath', 'Get-PSDrive') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($Number, $DiskNumber, $PartitionNumber, $DriveLetter, $ClassName, $Filter, $AccessPath, $PSProvider) } } }
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        if (-not $env:SystemRoot) { $env:SystemRoot = $env:TEMP }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+        Mock Write-InstallLog { }
+        # A disk that obeys the diskpart commands. Without an offset, a new partition goes in the largest free space: the worst case.
+        function Reset-Disk([long]$Size, [object[]]$Partition) { $script:DiskSize = $Size; $script:Table = New-Object Collections.ArrayList; foreach ($p in $Partition) { [void]$script:Table.Add((New-Object psobject -Property $p)) } }
+        function Add-ToDisk([long]$Size, [string]$Kind, [string]$OffsetKB) {
+            $cursor = [long]1MB; $free = @()
+            foreach ($p in @($script:Table | Sort-Object -Property Offset)) { $free += , @($cursor, ($p.Offset - $cursor)); $cursor = $p.Offset + $p.Size }
+            $free += , @($cursor, ($script:DiskSize - 1MB - $cursor))
+            if ($OffsetKB) { $offset = [long]$OffsetKB * 1KB; if (-not @($free | Where-Object { $offset -ge $_[0] -and $offset + $Size -le $_[0] + $_[1] }).Count) { throw "$Kind does not fit at $offset" } }
+            else { $best = $free | Sort-Object -Property { $_[1] } -Descending | Select-Object -First 1; if ($best[1] -lt $Size) { throw "no space for $Kind" }; $offset = $best[0] }
+            $number = 1; while (@($script:Table | Where-Object { $_.Number -eq $number }).Count) { $number++ }
+            [void]$script:Table.Add((New-Object psobject -Property @{ Number = $number; Offset = $offset; Size = $Size; Kind = $Kind; Letter = ''; GptType = ''; Guid = "{$Kind}"; HasWindows = $false; Locked = $false }))
+            $number
+        }
+        function Invoke-FakeDiskPart([string[]]$Command) {
+            $selected = 0
+            foreach ($line in $Command) {
+                $current = $script:Table | Where-Object { $_.Number -eq $selected }
+                switch -Regex ($line) {
+                    '^clean$' { $script:Table.Clear() }
+                    '^select partition (\d+)$' { $selected = [int]$Matches[1]; if (-not @($script:Table | Where-Object { $_.Number -eq $selected }).Count) { throw "partition $selected does not exist" } }
+                    '^delete partition override$' { $script:Table.Remove($current) }
+                    '^create partition (efi|msr|primary) size=(\d+)( offset=(\d+))?$' { $selected = Add-ToDisk ([long]$Matches[2] * 1MB) $Matches[1] $(if ($Matches.ContainsKey(4)) { $Matches[4] }) }
+                    '^create partition primary$' { $selected = Add-ToDisk 1MB 'trim' }
+                    '^format .*label="(\w+)"' { $current.Kind = $Matches[1] }
+                    '^assign letter=(\w)$' { $current.Letter = $Matches[1] }
+                    '^extend size=(\d+)$' {
+                        $end = $current.Offset + $current.Size + [long]$Matches[1] * 1MB
+                        if ($end -gt $script:DiskSize - 1MB -or @($script:Table | Where-Object { $_.Offset -gt $current.Offset -and $_.Offset -lt $end }).Count) { throw 'no contiguous space' }
+                        $current.Size += [long]$Matches[1] * 1MB
+                    }
+                }
+            }
+        }
+        Mock Invoke-DiskPart { Invoke-FakeDiskPart $Command }
+        Mock Get-PartitionInfo { $script:Table }
+        Mock Assert-TargetVolume { }
+        function New-Part([int]$Number, [long]$Offset, [long]$Size, [string]$Kind) { @{ Number = $Number; Offset = $Offset; Size = $Size; Kind = $Kind; Letter = ''; GptType = ''; Guid = "{$Kind}"; HasWindows = $false; Locked = $false } }
+    }
+
+    Context 'Erasing the disk around the image' {
+        It '<Case>: the image survives, and the final layout is the normal one' -TestCases @(
+            @{ Case = '512 GB SSD, Windows shrunk'; Disk = 512; Reserve = 52429; Parts = @(@(1, 0, 0.3, 'esp'), @(3, 0.32, 505, 'old'), @(5, 505.32, 5.5, 'image'), @(4, 510.9, 1, 'rec')) }
+            @{ Case = '512 GB SSD, image in the reserve'; Disk = 512; Reserve = 52429; Parts = @(@(1, 0, 0.3, 'esp'), @(3, 0.32, 459, 'old'), @(4, 459.4, 1, 'rec'), @(5, 506, 5.5, 'image')) }
+            @{ Case = '64 GB disk without reserve'; Disk = 64; Reserve = 0; Parts = @(@(1, 0, 0.1, 'esp'), @(3, 0.2, 57, 'old'), @(4, 57.2, 5.5, 'image')) }
+            @{ Case = 'data partition after it'; Disk = 1000; Reserve = 0; Parts = @(@(1, 0, 0.1, 'esp'), @(3, 0.2, 100, 'old'), @(5, 100.2, 5.5, 'image'), @(4, 106, 800, 'data')) }) {
+            param($Case, $Disk, $Reserve, $Parts)
+            Reset-Disk ($Disk * 1GB) @($Parts | ForEach-Object { New-Part $_[0] ([long][Math]::Floor($_[1] * 1024 + 1) * 1MB) ([long][Math]::Floor($_[2] * 1024) * 1MB) $_[3] })
+            $RecoveryPartitionMB = 1024
+            $image = $script:Table | Where-Object { $_.Kind -eq 'image' } | ForEach-Object { New-Object psobject -Property @{ Number = $_.Number; Offset = $_.Offset; Size = $_.Size } }
+            $drive = New-Object psobject -Property @{ Number = 0; Size = $Disk * 1GB }
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Disk = $drive; Partition = $null; ReserveMB = $Reserve; ImagePartition = $image }
+            Mock Get-FreeDriveLetter { if ($Count -eq 3) { 'W', 'S', 'R' } else { 'R' } }
+
+            Assert-PlanFeasible -Plan $plan -RequiredBytes 20GB
+            $made = Initialize-Target -Plan $plan
+            $made.Recovery | Should -Be ''
+            (@($script:Table | Sort-Object -Property Offset | ForEach-Object { $_.Kind }) -join ',') | Should -Be 'System,msr,Windows,image'
+            ($script:Table | Where-Object { $_.Kind -eq 'image' }).Offset | Should -Be $image.Offset
+
+            Complete-Target -Plan $plan -WindowsLetter 'W' | Should -Be 'R'
+            (@($script:Table | Sort-Object -Property Offset | ForEach-Object { $_.Kind }) -join ',') | Should -Be 'System,msr,Windows,Recovery'
+            [int](($script:Table | Where-Object { $_.Kind -eq 'Windows' }).Size / 1MB) | Should -Be (Get-WindowsPartitionMB -Disk $drive -ReserveMB $Reserve)
+        }
+        It 'without an image on the disk, everything is cleaned as always' {
+            Reset-Disk 512GB @((New-Part 1 1MB 100GB 'old'))
+            $drive = New-Object psobject -Property @{ Number = 0; Size = 512GB }
+            Mock Get-FreeDriveLetter { 'W', 'S', 'R' }
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Disk = $drive; Partition = $null; ReserveMB = 0 }
+            (Initialize-Target -Plan $plan).Recovery | Should -Be 'R'
+            (@($script:Table | Sort-Object -Property Offset | ForEach-Object { $_.Kind }) -join ',') | Should -Be 'System,msr,Windows,Recovery'
+            Complete-Target -Plan $plan -WindowsLetter 'W' | Should -BeNullOrEmpty
+        }
+        It 'the plan is refused if the new Windows does not fit before the image' {
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Disk = (New-Object psobject -Property @{ Number = 0; Size = 512GB }); Partition = $null; ReserveMB = 0; ImagePartition = (New-Object psobject -Property @{ Number = 5; Offset = 15GB; Size = 6GB }) }
+            Get-FailureCode { Assert-PlanFeasible -Plan $plan -RequiredBytes 20GB } | Should -Be 10016
+        }
+        It 'nothing is deleted if the partition with the image is not found' {
+            Reset-Disk 512GB @((New-Part 1 1MB 100GB 'old'))
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Disk = (New-Object psobject -Property @{ Number = 0; Size = 512GB }); Partition = $null; ReserveMB = 0; ImagePartition = (New-Object psobject -Property @{ Number = 5; Offset = 300GB; Size = 6GB }) }
+            Mock Get-FreeDriveLetter { 'W', 'S', 'R' }
+            Get-FailureCode { Initialize-Target -Plan $plan } | Should -Be 10011
+            $script:Table.Count | Should -Be 1
+        }
+        It 'a problem at the end is a warning: Windows is already installed' {
+            Reset-Disk 512GB @((New-Part 1 1MB 100GB 'old'))
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Disk = (New-Object psobject -Property @{ Number = 0; Size = 512GB }); Partition = $null; ReserveMB = 0; ImagePartition = (New-Object psobject -Property @{ Number = 5; Offset = 300GB; Size = 6GB }) }
+            Get-FailureCode { Complete-Target -Plan $plan -WindowsLetter 'W' } | Should -Be 'no error'
+            $script:ExitCode | Should -Be 0
+        }
+    }
+
+    Context 'Finding and checking it' {
+        BeforeEach {
+            $SignatureMode = 'Auto'
+            $script:Prepared = New-Object psobject -Property @{
+                Disk = (New-Object psobject -Property @{ Guid = '{g}'; Size = 512GB })
+                Image = (New-Object psobject -Property @{ PartitionGuid = '{i}'; Separate = $true; Path = '/a.wim'; Size = 5; Name = 'win11.wim'; Hash = @('AB'); Algorithm = 'SHA256'; Signed = $true })
+            }
+            Mock Get-Disk { New-Object psobject -Property @{ Number = 1; Guid = '{g}'; Size = 512GB } }
+            Mock Get-Partition { New-Object psobject -Property @{ PartitionNumber = 5; Guid = '{i}' } }
+            Mock Get-PartitionInfo { New-Object psobject -Property @{ Number = 5; Letter = ''; Offset = 1; Size = 2 } }
+            Mock Get-FreeDriveLetter { 'W' }
+            Mock Add-PartitionAccessPath { }
+            Mock Get-ImageDetail { throw 'it must not get this far' }
+        }
+        AfterEach { $script:Prepared = $null }
+        It 'stops without touching the disk if <Case> (code <Code>)' -TestCases @(@{ Case = 'the partition is gone'; Code = 10024 }, @{ Case = 'the file is not there'; Code = 10008 }) {
+            param($Case, $Code)
+            if ($Case -eq 'the partition is gone') { Mock Get-Partition { } }
+            Get-FailureCode { Resolve-ImageSource -Media $null } | Should -Be $Code
+        }
+        It 'the plan keeps its partition only if it is separate (<Separate>)' -TestCases @(@{ Separate = $true }, @{ Separate = $false }) {
+            param($Separate)
+            $script:Prepared.Image.Separate = $Separate; $DiskMode = 'Format'; $SsdOverprovision = $false
+            $plan = Get-PreparedPlan -Inventory (New-Object psobject -Property @{ Number = 1; Reason = ''; IsSsd = $true; Size = 512GB })
+            [bool]$plan.ImagePartition | Should -Be $Separate
+        }
+        It 'does not count as space to download' {
+            Get-RequiredSpace -Source (New-Object psobject -Property @{ Type = 'Disk'; Size = 5GB; Detail = (New-Object psobject -Property @{ ExpandedSize = 15GB }) }) | Should -Be ((15 + $FreeSpaceMarginGB) * 1GB)
+        }
+    }
+}
+
 Describe 'Delivered settings file' {
     It 'every name is a parameter of Win-Install.ps1, and no account is preset' {
         $command = Get-Command (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
         $json = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.json')) | ConvertFrom-Json
         foreach ($property in @($json.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') })) { $command.Parameters.ContainsKey($property.Name) | Should -Be $true }
         "$($json.ObfuscatedCredential)$($json.DomainName)$($json.ComputerName)" | Should -Be ''
+    }
+}
+
+Describe 'Internxt' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { $script:Log += "$Message`n" }
+        Mock Write-Host { }
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { $script:Reason = $_.Exception.Message; return $script:ExitCode }; 'no error' }
+        # Test data encrypted with OpenSSL: openssl enc -aes-256-ctr -K <key> -iv <index>. The text is "0123456789abcdef" three times.
+        $key = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
+        $index = '00112233445566778899aabbffffffff'
+        $text = '0123456789abcdef' * 3
+        $cipher = '8W6AnZuD+lPGLl/dZsHmF+bKFERo+xhTMbiLJQPulIIMM4Eiz6Wl8CptpAYxLzU+'
+        $share = 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/SecretCode'
+        function New-Answer($Data, [int]$Status = 200) { New-Object psobject -Property @{ Status = $Status; Data = $Data } }
+    }
+    BeforeEach { $script:Log = ''; $script:Reason = ''; $script:CertificateFile = ''; $script:Credential = $null; $script:ServerCredential = @{} }
+
+    Context 'Links' {
+        It '<Url> -> <Expected>' -TestCases @(
+            @{ Url = 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/abc'; Expected = $true }
+            @{ Url = 'https://internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/abc'; Expected = $true }
+            @{ Url = 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/abc'; Expected = $true }
+            @{ Url = 'https://notinternxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/abc'; Expected = $false }
+            @{ Url = 'https://server.local/images/install.wim'; Expected = $false }
+            @{ Url = ''; Expected = $false }) {
+            param($Url, $Expected)
+            Test-InternxtUrl -Url $Url | Should -Be $Expected
+        }
+        It 'reads the identifier and the code' {
+            $read = Get-InternxtShare -Url $share
+            "$($read.Id) $($read.Code)" | Should -Be '11111111-2222-3333-4444-555555555555 SecretCode'
+        }
+        It 'a folder is refused, and the code is never shown' {
+            Get-FailureCode { Get-InternxtShare -Url ($share -replace '/file/', '/folder/') } | Should -Be 10002
+            $script:Reason | Should -Not -Match 'SecretCode'
+        }
+        It 'a link that Internxt refuses is code 10008' {
+            Mock Invoke-InternxtApi { New-Answer $null 404 }
+            Get-FailureCode { Get-InternxtLink -Url $share } | Should -Be 10008
+        }
+        It 'gets the name, the size, the address, and the key' {
+            Mock Invoke-InternxtApi { New-Answer ('{"item":{"uuid":"u","size":"48","plainName":"install","type":"wim"}}' | ConvertFrom-Json) } -ParameterFilter { $Path -like '*/meta*' }
+            Mock Invoke-InternxtApi { New-Answer ("{`"links`":[{`"urls`":[`"https://storage/x`"],`"encryptionKey`":`"$key`",`"index`":`"$index`"}]}" | ConvertFrom-Json) } -ParameterFilter { $Path -like '*/download-links' }
+            $link = Get-InternxtLink -Url $share
+            "$($link.Name) $($link.Size) $($link.Url)" | Should -Be 'install.wim 48 https://storage/x'
+        }
+    }
+
+    Context 'Decryption' {
+        It 'the whole file' {
+            $file = Join-Path $TestDrive 'whole.bin'
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($cipher))
+            Unprotect-InternxtFile -Path $file -Key $key -Index $index
+            [IO.File]::ReadAllText($file) | Should -Be $text
+        }
+        It 'only the part that starts at byte <Offset>' -TestCases @(@{ Offset = 3 }, @{ Offset = 16 }, @{ Offset = 37 }) {
+            param($Offset)
+            $bytes = [Convert]::FromBase64String($cipher); $file = Join-Path $TestDrive "part$Offset.bin"
+            [IO.File]::WriteAllBytes($file, [byte[]]$bytes[$Offset..($bytes.Length - 1)])
+            Unprotect-InternxtFile -Path $file -Key $key -Index $index -Offset $Offset
+            [IO.File]::ReadAllText($file) | Should -Be $text.Substring($Offset)
+        }
+    }
+
+    Context 'Certificate: public, never the ones in certs' {
+        BeforeEach {
+            $folder = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory((Join-Path $folder 'certs'))
+            [IO.File]::WriteAllText((Join-Path (Join-Path $folder 'certs') 'own.cer'), 'not even read')
+            $ImageSourceOrder = @('Url'); $ImageUrl = $share; $ImageSignaturePath = ''; $ImageSmbPath = ''
+        }
+        It 'the connection is checked, without the certificates of the own servers' {
+            $script:CertificateFile = 'X:\t\c.pem'
+            foreach ($RequireSecureConnection in $true, $false) {
+                $option = @(Get-CurlSecurityOption -PublicServer) -join '|'
+                $option | Should -Not -Match 'cacert|insecure'
+                $option | Should -Match 'proto = "=https"'
+            }
+        }
+        It 'curl gets neither the certificates nor the account' {
+            $script:CertificateFile = 'X:\t\c.pem'
+            $script:Credential = New-AccountCredential -User 'u' -Secret 'p'
+            Mock Invoke-Tool { $script:Config = [IO.File]::ReadAllText($ArgumentList[2]); New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+            [void](Invoke-Curl -Url 'https://gateway.internxt.com/x' -PublicServer)
+            $script:Config | Should -Match 'gateway.internxt.com'
+            $script:Config | Should -Not -Match 'cacert|user ='
+            [void](Invoke-Curl -Url 'https://server.local/x')
+            $script:Config | Should -Match 'cacert'
+        }
+        It 'with only Internxt, certs is not even read' {
+            @(Get-ServerCertificateFile -ScriptDirectory $folder -MediaLetter @()).Count | Should -Be 0
+            @(Import-ServerCertificate -ScriptDirectory $folder -MediaLetter @()).Count | Should -Be 0
+            $script:CertificateFile | Should -Be ''
+            $script:Log | Should -Match 'public certificate'
+        }
+        It 'certs is still used if <Case>' -TestCases @(
+            @{ Case = 'the image is on an own server'; Name = 'ImageUrl'; Value = 'https://server.local/install.wim' }
+            @{ Case = 'the signature is on an own server'; Name = 'ImageSignaturePath'; Value = 'https://server.local/signatures/' }) {
+            param($Case, $Name, $Value)
+            Set-Variable -Name $Name -Value $Value
+            $SignatureMode = 'Auto'
+            Test-InternxtOnly | Should -Be $false
+            @(Get-ServerCertificateFile -ScriptDirectory $folder -MediaLetter @()).Count | Should -Be 1
+        }
+        It 'a certificate problem does not send anybody to certs' {
+            Mock Invoke-CurlOnce { New-Object psobject -Property @{ ExitCode = 60; Output = @() } }
+            Get-FailureCode { Invoke-Curl -Url 'https://gateway.internxt.com/x' -PublicServer } | Should -Be 10022
+            $script:Reason | Should -Match 'certs folder is not used'
+        }
+        It 'the CAs of the previous Windows are added, and a problem with them stops nothing' {
+            Mock Add-TrustedCertificate { $script:Added = @($Certificate).Count }
+            $script:Added = 0
+            Import-PublicRoot -Certificate @()
+            $script:Added | Should -Be 0
+            { Import-PublicRoot -Certificate 'AAAA' } | Should -Not -Throw
+        }
+    }
+}
+
+Describe 'Why the questions appear' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        if (-not (Get-Command -Name Get-CimInstance -ErrorAction SilentlyContinue)) { function global:Get-CimInstance { param($ClassName, $Filter) } }
+        Mock Write-InstallLog { $script:Log += "$Message`n" }
+        Mock Get-CimInstance { New-Object psobject -Property @{ DeviceID = 'C:'; DriveType = 3 } }
+    }
+    BeforeEach { $script:Log = '' }
+    It 'the answers were already used' {
+        Mock Test-VolumeFile { $Path -like '*boot.json' }
+        Write-PreparedProblem -ScriptDirectory 'E:\scripts'
+        $script:Log | Should -Match 'already used or canceled'
+    }
+    It 'the answers cannot be used, DiskMode <Mode>, answer <Answer> -> <Expected>' -TestCases @(
+        @{ Mode = 'Menu'; Answer = '0'; Expected = 10024 }, @{ Mode = 'Menu'; Answer = '1'; Expected = 'continues' }, @{ Mode = 'Format'; Answer = '0'; Expected = 'continues' }) {
+        param($Mode, $Answer, $Expected)
+        $DiskMode = $Mode; $script:ExitCode = 0
+        Mock Write-Host { }
+        Mock Test-VolumeFile { $true }
+        Mock Read-Choice { $Answer }
+        $result = try { Write-PreparedProblem -ScriptDirectory 'C:\x'; 'continues' } catch { $script:ExitCode }
+        $result | Should -Be $Expected
+    }
+    It 'nothing was prepared: says whose settings are used' {
+        Mock Test-VolumeFile { $false }
+        Write-PreparedProblem -ScriptDirectory 'E:\scripts'
+        $script:Log | Should -Match 'E:\\scripts'
+    }
+    It 'Windows was installed <Hours> h ago -> <Expected>' -TestCases @(@{ Hours = 1; Expected = 1 }, @{ Hours = 100; Expected = 0 }) {
+        param($Hours, $Expected)
+        $ReinstallGuardHours = 2
+        Mock Test-Path { $true }
+        Mock Get-Item { New-Object psobject -Property @{ LastWriteTime = (Get-Date).AddHours(-$Hours) } }
+        @(Get-HoursSinceInstall -Partition (New-Object psobject -Property @{ Letter = 'C'; HasWindows = $true })).Count | Should -Be $Expected
     }
 }

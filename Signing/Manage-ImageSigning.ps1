@@ -18,7 +18,7 @@
     folder set in ImageSignaturePath. Neither of the two is secret.
 
     Requirements: Windows PowerShell 5.1 with .NET Framework 4.7.2 or later, or PowerShell 7. No elevation needed.
-    Version     : 1.0.0 (2026-12-26)
+    Version     : 1.1.0 (2026-12-27)
     Author      : <fill in>
 
     Exit codes:

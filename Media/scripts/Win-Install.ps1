@@ -14,6 +14,10 @@
     4. If the image is remote, downloads it to the prepared Windows partition, never to the media.
     5. Verifies the hash, applies the image, and configures UEFI boot and the recovery partition.
 
+    INTERNXT: ImageUrl can be the share link of a file in Internxt (https://.../sh/file/<id>/<code>). It is detected by its address, and the image
+    is downloaded through the Internxt API and decrypted on the prepared Windows partition. Before touching the disk, the link and the key are checked.
+    Links to folders, or protected with a password, are not supported. Its certificate is public: the certs folder is not used with Internxt.
+
     IMAGE SIGNATURE: if there are public keys (*.pub.json) next to this script, the image must have a valid signature
     (install.wim.sig.json, next to the image or in ImageSignaturePath) or match ImageHash. See SignatureMode.
     Keys and signatures are created with Manage-ImageSigning.ps1.
@@ -30,13 +34,15 @@
 
     PREPARED REINSTALLATION: Start-WinReinstall.ps1 asks and checks everything from the Windows that will be replaced, and leaves the answers
     in \Win-Install.prepared. If this script finds them, it uses them without asking. They are valid once, on that computer, and for a limited time.
+    That script can also leave the image on the disk, copied or downloaded before the restart (DownloadImageIn). To erase the whole disk, the image waits
+    in a temporary partition: everything else is erased, and that partition is deleted, and its space used, when Windows has been applied.
 
     CONFIGURATION: WinPE calls this script without parameters. Values are taken, from highest to lowest priority, from:
     the command line, the prepared reinstallation, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 1.0.0 (2026-12-26)
+    Version     : 1.1.0 (2026-12-27)
     Author      : <fill in>
 
     Exit codes:
@@ -80,6 +86,10 @@
     Unattended: ERASES the internal disk and leaves 10% unpartitioned if it is an SSD.
 
 .EXAMPLE
+    .\Win-Install.ps1 -ImageSourceOrder Url -ImageUrl 'https://drive.internxt.com/sh/file/<id>/<code>'
+    Shows the menu and installs an image shared with Internxt.
+
+.EXAMPLE
     .\Win-Install.ps1 -WhatIf
     In WinPE: runs every check and shows the plan, without making changes.
 #>
@@ -101,8 +111,17 @@ param(
 
     # http(s) URL of a file or a folder (ending in /, with directory listing enabled on the server).
     # http:// is accepted only if RequireSecureConnection is $false.
+    # It can also be the share link of a file in Internxt: https://.../sh/file/<id>/<code>. Anyone with the link can read the file.
     [ValidatePattern('^$|^https?://\S+$')]
     [string]$ImageUrl = '',
+
+    # Domains whose /sh/ links are treated as Internxt links, with their subdomains.
+    [ValidatePattern('^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$')]
+    [string[]]$InternxtDomain = @('internxt.com'),
+
+    # Address of the Internxt API. Always https://.
+    [ValidatePattern('^https://[^\s?#]+$')]
+    [string]$InternxtApiUrl = 'https://gateway.internxt.com',
 
     # \\server\share\folder\image.wim, or just the folder.
     [ValidatePattern('^$|^[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/].*)?$')]
@@ -127,6 +146,7 @@ param(
 
     # Signature file, or folder with the signature files: http(s) URL, \\server\share\folder, or path. Name only: next to the script;
     # with a leading \: on the media. Empty = next to the image, with the same name plus .sig.json.
+    # With an Internxt image, empty = next to the script. It cannot be an Internxt link.
     [ValidatePattern('^$|^https?://\S+$|^([A-Za-z]:)?[^:*?"<>|]+$')]
     [string]$ImageSignaturePath = '',
 
@@ -224,6 +244,11 @@ param(
     [ValidateRange(1, 168)]
     [int]$PreparedMaxAgeHours = 24,
 
+    # When Start-WinReinstall.ps1 gets an image that is on a web server or a share. Windows: before the restart, so that WinPE needs no network.
+    # WinPE: after the restart. An image next to Start-WinReinstall.ps1 is always copied before, and nothing is downloaded.
+    [ValidateSet('Windows', 'WinPE')]
+    [string]$DownloadImageIn = 'Windows',
+
     # Do not use the prepared reinstallation, even if there is one.
     [switch]$IgnorePrepared,
 
@@ -274,7 +299,7 @@ param(
 
     [ValidateRange(1, 50)] [int]$DownloadRetry = 5,
     [ValidateRange(5, 300)] [int]$ConnectTimeoutSec = 30,
-    # Maximum time to check that the image is available at the URL. SMB uses the time limits of Windows.
+    # Maximum time to check that the image is available at the URL. With an Internxt link, it applies to each request. SMB uses the time limits of Windows.
     [ValidateRange(3, 60)] [int]$ImageCheckTimeoutSec = 8,
 
     # Root folders that belong to Windows and go to Windows.old. Everything else stays where it is.
@@ -320,6 +345,7 @@ $script:StagedLetter = ''
 $script:NetworkTried = $false
 $script:UncheckedServer = @()      # Start-WinReinstall.ps1: servers whose account could not be checked
 $script:PreparedFolder = 'Win-Install.prepared'
+$script:LocalSource = @('Media', 'Folder', 'Disk')   # Images that are not downloaded: on the media, next to Start-WinReinstall.ps1, and prepared on the disk
 $script:EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $script:BasicType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
 
@@ -804,25 +830,60 @@ function Get-WindowsPartitionMB {
 
 function Get-DiskPartLayout {
     # Layout recommended by Microsoft: EFI, MSR, Windows, Recovery and, at the end, the reserve.
-    param([int]$WindowsMB, [string]$SystemLetter, [string]$WindowsLetter, [string]$RecoveryLetter)
+    # DeletePartition: numbers of the partitions to delete, instead of cleaning the disk, when one of them has the image. The recovery partition is then
+    # created at the end (Complete-Target), when its place is free.
+    param([int]$WindowsMB, [string]$SystemLetter, [string]$WindowsLetter, [string]$RecoveryLetter, [int[]]$DeletePartition, [switch]$KeepImage)
+    # With the image in the middle there are several free spaces, and diskpart could choose any of them: the position (in KB) is given, from 1 MB.
+    $at = if ($KeepImage) { ' offset=1024', " offset=$((1 + $EfiPartitionMB) * 1024)", " offset=$((1 + $EfiPartitionMB + $MsrPartitionMB) * 1024)" } else { '', '', '' }
     'attributes disk clear readonly noerr'
     'online disk noerr'
-    'clean'
-    'convert gpt'
-    "create partition efi size=$EfiPartitionMB"
+    if ($KeepImage) { foreach ($number in $DeletePartition) { "select partition $number"; 'delete partition override' } }
+    else {
+        'clean'
+        'convert gpt'
+    }
+    "create partition efi size=$EfiPartitionMB$($at[0])"
     'format quick fs=fat32 label="System"'
     "assign letter=$SystemLetter"
-    "create partition msr size=$MsrPartitionMB"
-    "create partition primary size=$WindowsMB"
+    "create partition msr size=$MsrPartitionMB$($at[1])"
+    "create partition primary size=$WindowsMB$($at[2])"
     'format quick fs=ntfs label="Windows"'
     "assign letter=$WindowsLetter"
-    if ($RecoveryPartitionMB -gt 0) {
-        "create partition primary size=$RecoveryPartitionMB"
-        'format quick fs=ntfs label="Recovery"'
-        "assign letter=$RecoveryLetter"
-        'set id="de94bba4-06d1-4d40-a16a-bfd50179d6ac"'
-        'gpt attributes=0x8000000000000001'
-    }
+    if ($RecoveryPartitionMB -gt 0 -and -not $KeepImage) { Get-RecoveryLayout -Letter $RecoveryLetter }
+}
+
+function Get-RecoveryLayout {
+    # OffsetMB: position. 0 = right after the previous partition, on a disk that was cleaned.
+    param([string]$Letter, [long]$OffsetMB = 0)
+    "create partition primary size=$RecoveryPartitionMB$(if ($OffsetMB) { " offset=$($OffsetMB * 1024)" })"
+    'format quick fs=ntfs label="Recovery"'
+    "assign letter=$Letter"
+    'set id="de94bba4-06d1-4d40-a16a-bfd50179d6ac"'
+    'gpt attributes=0x8000000000000001'
+}
+
+function Get-FirstWindowsMB {
+    # Size of the Windows partition when it is created. If the image is on the same disk, it has to fit before it, and grows at the end.
+    param([psobject]$Disk, [int]$ReserveMB, [psobject]$ImagePartition)
+    $total = Get-WindowsPartitionMB -Disk $Disk -ReserveMB $ReserveMB
+    if (-not $ImagePartition) { return $total }
+    [int][Math]::Min($total, [Math]::Floor($ImagePartition.Offset / 1MB) - $EfiPartitionMB - $MsrPartitionMB - 4)   # 4 MB for the alignment
+}
+
+function Find-ImagePartition {
+    # Reads again the partition that has the image. By its position and size: its number can change when others are deleted and created.
+    param([psobject]$Disk, [psobject]$Info)
+    $found = @(Get-PartitionInfo -Number $Disk.Number | Where-Object { $_.Offset -eq $Info.Offset -and $_.Size -eq $Info.Size })
+    if ($found.Count -ne 1) { Stop-Install -Code 10011 -Message "The temporary partition with the image is not on disk $($Disk.Number)." }
+    $found[0]
+}
+
+function Clear-SsdReserve {
+    # Quick format sends TRIM, so the SSD knows the reserved area is free. No noerr: if creation fails, diskpart stops.
+    param([psobject]$Disk, [int]$ReserveMB)
+    if (-not $ReserveMB) { return }
+    Invoke-DiskPart -Disk $Disk -AllowFailure -Command 'create partition primary', 'format quick fs=ntfs', 'delete partition override'
+    Write-InstallLog -Message ('SSD reserve: {0:N0} GB unpartitioned.' -f ($ReserveMB / 1024))
 }
 
 function Invoke-DiskPart {
@@ -1221,10 +1282,18 @@ function Read-ImageSignature {
 #endregion
 
 #region Secure connections and credentials
+function Test-InternxtOnly {
+    # $true if the only server is Internxt. Then the certificates of the own servers are not needed.
+    $active = @(Get-ActiveSource)
+    if ($active -notcontains 'Url' -or -not (Test-InternxtUrl -Url $ImageUrl)) { return $false }
+    if ($active -contains 'Smb' -and $SmbTransport -eq 'Quic') { return $false }
+    -not ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^https://')
+}
+
 function Get-ServerCertificateFile {
     # Files of ServerCertificatePath. A missing folder is normal; a missing file is an error.
     param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
-    if (-not $ServerCertificatePath) { return }
+    if (-not $ServerCertificatePath -or (Test-InternxtOnly)) { return }
     $candidates = @(Get-UnattendCandidate -Path $ServerCertificatePath -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)
     $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
     if ($file) { return $file }
@@ -1258,6 +1327,7 @@ function Test-SelfSigned {
 function Import-ServerCertificate {
     # Loads the certificates and writes them to a file for curl. A damaged file is an error, so that it cannot go unnoticed.
     param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
+    if (Test-InternxtOnly) { Write-InstallLog -Message 'Internxt has a public certificate: the certificates in ServerCertificatePath are not used.'; return }
     $certificates = @()
     foreach ($file in @(Get-ServerCertificateFile -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)) {
         $name = Split-Path -Path $file -Leaf
@@ -1295,6 +1365,16 @@ function Add-TrustedCertificate {
         $store.Open('ReadWrite')
         try { $store.Add($item) } finally { $store.Close() }
     }
+}
+
+function Import-PublicRoot {
+    # CAs that the previous Windows trusted. WinPE includes only a few and gets the others from the internet, if it can. They stay in RAM.
+    param([AllowEmptyCollection()] [string[]]$Certificate)
+    if (-not $Certificate) { return }
+    try {
+        Add-TrustedCertificate -Certificate @($Certificate | ForEach-Object { New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, [Convert]::FromBase64String($_)) })
+        Write-InstallLog -Message "$($Certificate.Count) CAs that the previous Windows trusted were added to WinPE."
+    } catch { Write-InstallLog -Level WARN -Message "The CAs of the previous Windows could not be added: $($_.Exception.Message)" }
 }
 
 function Assert-SecureSetting {
@@ -1423,16 +1503,18 @@ function Get-ImageDetail {
 }
 
 function Get-SafeUrl {
-    # URL for the log, without credentials or query parameters (they may carry tokens).
+    # URL for the log, without credentials or query parameters (they may carry tokens), or the code of an Internxt link.
     param([string]$Url)
-    ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
+    $safe = ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
+    if (Test-InternxtUrl -Url $Url) { $safe = $safe -replace '(/sh/(file|folder)/[^/]+)/.*$', '$1/***' }
+    $safe
 }
 
 function Get-HttpStatus {
     # Status of the last response: with redirects or authentication there are several.
     param([string]$HeaderFile)
     if (-not (Test-Path -LiteralPath $HeaderFile)) { return 0 }
-    $status = [regex]::Matches([string](Get-Content -LiteralPath $HeaderFile -Raw), '(?m)^HTTP/\S+\s+(\d{3})')
+    $status = [regex]::Matches("$(Get-Content -LiteralPath $HeaderFile -Raw)", '(?m)^HTTP/\S+\s+(\d{3})')
     if ($status.Count -gt 0) { [int]$status[$status.Count - 1].Groups[1].Value } else { 0 }
 }
 
@@ -1450,6 +1532,9 @@ function Get-FinalUrl {
 
 function Get-CurlSecurityOption {
     # Certificate revocation is not checked: the revocation lists are usually out of reach from WinPE and would use up the time limit.
+    # PublicServer: always over HTTPS and with a valid certificate, issued by a CA that Windows knows.
+    param([switch]$PublicServer)
+    if ($PublicServer) { return 'proto = "=https"', 'tlsv1.2', 'ssl-no-revoke' }
     if (-not $RequireSecureConnection) { return 'insecure', 'proto = "=http,https"' }
     'proto = "=https"', 'tlsv1.2', 'ssl-no-revoke'
     if ($script:CertificateFile) { 'cacert = "{0}"' -f ($script:CertificateFile -replace '\\', '/') }
@@ -1457,7 +1542,9 @@ function Get-CurlSecurityOption {
 
 function Invoke-Curl {
     # Runs curl. If the server asks for credentials or rejects them, requests them and tries again.
-    param([Parameter(Mandatory = $true)] [string]$Url, [string[]]$Option = @(), [switch]$ShowProgress, [string]$SampleFile = '', [string]$HeaderFile = '', [long]$SampleByte = 5)
+    # PublicServer: the server belongs to someone else (Internxt). It never gets the configured account, none is requested, and the certificates of
+    # ServerCertificatePath, which are those of the own servers, are not used to check it.
+    param([Parameter(Mandatory = $true)] [string]$Url, [string[]]$Option = @(), [switch]$ShowProgress, [string]$SampleFile = '', [string]$HeaderFile = '', [long]$SampleByte = 5, [switch]$PublicServer)
     $server = ([Uri]$Url).Host
     $ownHeader = ''
     if (-not $HeaderFile) {
@@ -1466,12 +1553,12 @@ function Invoke-Curl {
     }
     try {
         while ($true) {
-            $credential = Get-ServerCredential -Server $server
+            $credential = if ($PublicServer) { $null } else { Get-ServerCredential -Server $server }
             # curl prefers the user name in the address. If another one was entered, that one must be used.
             if ($script:ServerCredential.ContainsKey($server)) { $Url = $Url -replace '^(https?://)[^/@]*@', '$1' }
-            $result = Invoke-CurlOnce -Url $Url -Option $Option -Credential $credential -ShowProgress:$ShowProgress -SampleFile $SampleFile -HeaderFile $HeaderFile -SampleByte $SampleByte
+            $result = Invoke-CurlOnce -Url $Url -Option $Option -Credential $credential -ShowProgress:$ShowProgress -SampleFile $SampleFile -HeaderFile $HeaderFile -SampleByte $SampleByte -PublicServer:$PublicServer
             # 22 = HTTP error (56 in some versions with HTTP/2).
-            if (@(22, 56) -contains $result.ExitCode -and (Get-HttpStatus -HeaderFile $HeaderFile) -eq 401) {
+            if (-not $PublicServer -and @(22, 56) -contains $result.ExitCode -and (Get-HttpStatus -HeaderFile $HeaderFile) -eq 401) {
                 $final = Get-FinalUrl -Url $Url -HeaderFile $HeaderFile
                 if ($final.GetLeftPart('Authority') -ne ([Uri]$Url).GetLeftPart('Authority')) {
                     # Credentials must never be sent to a server other than the configured one.
@@ -1482,9 +1569,13 @@ function Invoke-Curl {
                 continue
             }
             # 1 = redirect to http://. The rest are certificate and TLS errors. During the download they are retried like any other.
-            if ($RequireSecureConnection -and -not $ShowProgress -and @(1, 35, 51, 60, 77, 83, 90, 91) -contains $result.ExitCode) {
+            if (($RequireSecureConnection -or $PublicServer) -and -not $ShowProgress -and @(1, 35, 51, 60, 77, 83, 90, 91) -contains $result.ExitCode) {
                 if ($result.ExitCode -eq 1) { Stop-Install -Code 10022 -Message "$server uses or redirects to an address without encryption (http://). Use the https:// address, or set RequireSecureConnection to false" }
                 $detail = @($result.Output | Where-Object { $_ -match 'curl:' }) -join ' '
+                if ($PublicServer) {
+                    Stop-Install -Code 10022 -Message ("no secure connection to $server. $detail. Its certificate is public, and the certs folder is not used. " +
+                        "Check the clock of this computer ($(Get-Date -Format 'yyyy-MM-dd HH:mm')). If it is right, WinPE does not know the CA: start from Windows with Start-WinReinstall.ps1, which brings the CAs that Windows trusts")
+                }
                 Stop-Install -Code 10022 -Message ("no secure connection to $server. $detail. " +
                     "Check that the root CA certificate is in ServerCertificatePath, that the certificate includes the name $server, and the clock of this computer ($(Get-Date -Format 'yyyy-MM-dd HH:mm')).")
             }
@@ -1495,9 +1586,9 @@ function Invoke-Curl {
 
 function Invoke-CurlOnce {
     # Options go in a temporary file in RAM so the password does not appear on the command line or in the log.
-    param([string]$Url, [string[]]$Option, [Management.Automation.PSCredential]$Credential, [switch]$ShowProgress, [string]$SampleFile, [string]$HeaderFile, [long]$SampleByte)
+    param([string]$Url, [string[]]$Option, [Management.Automation.PSCredential]$Credential, [switch]$ShowProgress, [string]$SampleFile, [string]$HeaderFile, [long]$SampleByte, [switch]$PublicServer)
     $quote = { param($text) '"{0}"' -f ($text -replace '\\', '\\' -replace '"', '\"') }
-    $lines = @("url = $(& $quote $Url)", 'location', 'fail', 'show-error', "connect-timeout = $(if ($SampleFile) { $ImageCheckTimeoutSec } else { $ConnectTimeoutSec })") + @(Get-CurlSecurityOption) + $Option
+    $lines = @("url = $(& $quote $Url)", 'location', 'fail', 'show-error', "connect-timeout = $(if ($SampleFile) { $ImageCheckTimeoutSec } else { $ConnectTimeoutSec })") + @(Get-CurlSecurityOption -PublicServer:$PublicServer) + $Option
     if ($Credential) {
         $lines += 'anyauth'
         $lines += "user = $(& $quote ('{0}:{1}' -f $Credential.UserName, $Credential.GetNetworkCredential().Password))"
@@ -1540,18 +1631,20 @@ function Wait-CurlSample {
 
 function Test-UrlImage {
     # Requests only the first bytes: checks access, credentials, and that it is a WIM. Returns the size (0 = unknown).
-    param([string]$Url)
+    # InternxtLink: result of Get-InternxtLink, to decrypt them.
+    param([string]$Url, [psobject]$InternxtLink)
     $sample = Join-Path $env:TEMP ('s-{0}.bin' -f [Guid]::NewGuid().ToString('N'))
     $header = "$sample.txt"
     try {
         # limit-rate keeps the sample small if the server ignores the range and sends the whole file.
-        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -Option @(
+        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -PublicServer:([bool]$InternxtLink) -Option @(
             'silent', 'show-error', 'no-buffer', 'range = 0-255', 'limit-rate = 1M', "max-time = $ImageCheckTimeoutSec",
             "output = `"$($sample -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
         # 28 = timed out: normal if the range was ignored, as long as the WIM header arrived.
         if (@(0, 28) -notcontains $result.ExitCode -or -not (Test-Path -LiteralPath $sample)) {
             Stop-Install -Code 10008 -Message "curl exited with code $($result.ExitCode): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')"
         }
+        if ($InternxtLink) { Unprotect-InternxtFile -Path $sample -Key $InternxtLink.Key -Index $InternxtLink.Index }
         if (-not (Test-WimHeader -Path $sample)) { Stop-Install -Code 10010 -Message 'The URL does not return a WIM or ESD.' }
         $text = if (Test-Path -LiteralPath $header) { Get-Content -LiteralPath $header -Raw } else { '' }
         $total = [regex]::Matches($text, '(?im)^content-range:\s*bytes\s+\d+-\d+/(\d+)')
@@ -1660,6 +1753,7 @@ function Select-ImageFile {
 function Resolve-UrlImage {
     # Image behind a URL: Name, Location, and Size. ImageCheckTimeoutSec covers all the requests together.
     param([string]$Url, [string]$Preferred = '')
+    if (Test-InternxtUrl -Url $Url) { return Resolve-InternxtImage -Url $Url }
     $limit = $ImageCheckTimeoutSec
     $watch = $script:CheckWatch = [Diagnostics.Stopwatch]::StartNew()
     $isFolder = Test-UrlFolder -Url $Url
@@ -1823,10 +1917,12 @@ function Test-SmbDenied {
 }
 
 function Save-SmbImage {
+    # Copies an image from a share, or from a local folder, with progress.
     param([string]$Path, [string]$Destination)
     Write-InstallLog -Message "Copying $Path"
     $robocopy = Join-Path $env:SystemRoot 'System32\robocopy.exe'
     $source = $Path.Substring(0, $Path.LastIndexOf('\'))
+    if ($source -match ':$') { $source += '\' }   # "E:" alone is the current folder of that drive
     $name = $Path.Substring($Path.LastIndexOf('\') + 1)
     if (Test-Path -LiteralPath $robocopy) {
         $code = Invoke-ConsoleTool -FilePath $robocopy -ArgumentList $source, $Destination, $name, '/J', "/R:$DownloadRetry", '/W:5', '/NJH', '/NJS', '/NDL'
@@ -1866,6 +1962,9 @@ function Get-UrlText {
 function Get-SignatureLocation {
     # Where the signature file of an image is: ImageSignaturePath (file or folder) or, if it is empty, next to the image.
     param([string]$Name, [string]$ImageLocation)
+    if (Test-InternxtUrl -Url $ImageSignaturePath) { Stop-Install -Code 10002 -Message 'ImageSignaturePath cannot be an Internxt link' }
+    # An Internxt link has nothing next to it: the signature is looked for next to the script.
+    if (-not $ImageSignaturePath -and (Test-InternxtUrl -Url $ImageLocation)) { return "$Name.sig.json" }
     $target = if ($ImageSignaturePath) { $ImageSignaturePath } else { $ImageLocation }
     if ($target -match '^https?://') {
         $address = New-Object UriBuilder($target)
@@ -1951,6 +2050,7 @@ function Resolve-ImageSource {
     # Usable sources, by priority. They are checked BEFORE touching the disk.
     # The network is set up only when a network source is reached: with a local image it is not needed.
     param([psobject]$Media)
+    if (Get-JsonValue -Object $script:Prepared -Name 'Image') { return Resolve-PreparedImage }
     $sources = @()
     $failure = 0
     $chosenName = ''
@@ -1978,7 +2078,7 @@ function Resolve-ImageSource {
             $trust = Resolve-ImageTrust -Name $selected.Name -ImageLocation $selected.Location -Size $selected.Size
             # The editions of a URL image are known only after downloading it.
             $detail = if ($type -eq 'Url') { $null } else { Get-ImageDetail -Path $selected.Location }
-            $source = New-Object psobject -Property @{ Type = $type; Location = $selected.Location; Size = [long]$selected.Size; Detail = $detail; Trust = $trust; Verified = $false }
+            $source = New-Object psobject -Property @{ Type = $type; Name = $selected.Name; Location = $selected.Location; Size = [long]$selected.Size; Detail = $detail; Trust = $trust; Verified = $false }
             if ($type -eq 'Media' -and $sources.Count -eq 0) {
                 # A verified local image needs no fallback.
                 Assert-ImageHash -Path $source.Location -Trust $trust
@@ -2001,22 +2101,24 @@ function Resolve-ImageSource {
 }
 
 function Get-SourceImage {
-    # Gets the first image that can be read and verified. Remote images are downloaded to the Windows partition; media images are used in place.
+    # Gets the first image that can be read and verified. Remote images are downloaded to Directory; local ones are used in place.
     param([object[]]$Source, [string]$Directory)
     $failure = 10013
     foreach ($item in $Source) {
         $download = $null
         try {
-            if ($item.Type -eq 'Media') { $file = $item.Location }
+            if ($script:LocalSource -contains $item.Type) { $file = $item.Location }
             elseif ($item.Type -eq 'Url') {
-                $extension = if ((Get-SafeUrl -Url $item.Location) -match '\.esd$') { 'esd' } else { 'wim' }
+                $internxt = Test-InternxtUrl -Url $item.Location
+                $fileName = if ($internxt) { $item.Name } else { Get-SafeUrl -Url $item.Location }
+                $extension = if ($fileName -match '\.esd$') { 'esd' } else { 'wim' }
                 $file = $download = "$Directory\url.$extension"
-                Save-UrlImage -Url $item.Location -Destination $download
+                if ($internxt) { Save-InternxtImage -Url $item.Location -Destination $download } else { Save-UrlImage -Url $item.Location -Destination $download }
             } else { $file = $download = Save-SmbImage -Path $item.Location -Destination $Directory }
             if (-not $item.Verified) { Assert-ImageHash -Path $file -Trust $item.Trust }
-            if ($item.Type -ne 'Media') { $item.Detail = Get-ImageDetail -Path $file }
+            if ($script:LocalSource -notcontains $item.Type) { $item.Detail = Get-ImageDetail -Path $file }
             $script:ExitCode = 0
-            return New-Object psobject -Property @{ Path = $file; Detail = $item.Detail }
+            return New-Object psobject -Property @{ Path = $file; Detail = $item.Detail; Trust = $item.Trust }
         } catch {
             if ($script:ExitCode -ne 0) { $failure = $script:ExitCode }
             Write-InstallLog -Level WARN -Message "$($item.Type) source skipped: $($_.Exception.Message)"
@@ -2032,10 +2134,200 @@ function Get-RequiredSpace {
     $needed = [long]0
     foreach ($item in $Source) {
         $expanded = if ($item.Detail) { [long]$item.Detail.ExpandedSize } else { [long][Math]::Max(20GB, 2 * $item.Size) }
-        $file = if ($item.Type -eq 'Media') { [long]0 } else { [long]$item.Size }
+        $file = if (@('Media', 'Disk') -contains $item.Type) { [long]0 } else { [long]$item.Size }
         $needed = [Math]::Max($needed, $expanded + $file)
     }
     $needed + $FreeSpaceMarginGB * 1GB
+}
+#endregion
+
+#region Internxt
+# A share link (https://.../sh/file/<id>/<code>) opens a web page, not the file. The API gives a temporary address of the file, which is stored
+# encrypted with AES-256 CTR, and its key. The share code and the key are never written to the log.
+function Test-InternxtUrl {
+    # $true for the share links of InternxtDomain and its subdomains. Folder links are included, so they can be refused with a clear message.
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -notmatch '^https?$' -or $uri.AbsolutePath -notmatch '/sh/(file|folder)(/|$)') { return $false }
+    @($InternxtDomain | Where-Object { $uri.Host -eq $_ -or $uri.Host -like "*.$_" }).Count -gt 0
+}
+
+function Get-InternxtShare {
+    # Identifier (a GUID, written as Base64 in the link) and code of a share link.
+    param([string]$Url)
+    if ($Url -notmatch '/sh/file/([A-Za-z0-9_-]{22})/([^/?#]+)') {
+        Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is not a link to an Internxt file (https://.../sh/file/<id>/<code>). Folders cannot be used: share the image file"
+    }
+    $code = $Matches[2]
+    $bytes = [Convert]::FromBase64String($Matches[1].Replace('-', '+').Replace('_', '/') + '==')
+    New-Object psobject -Property @{ Id = ([guid]([BitConverter]::ToString($bytes) -replace '-', '')).ToString(); Code = $code }
+}
+
+function Get-JsonValue {
+    # Property of a JSON answer, or nothing if it is missing: strict mode does not allow reading it directly.
+    param([AllowNull()] [object]$Object, [string]$Name)
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name }
+}
+
+function ConvertFrom-HexText {
+    param([string]$Text)
+    $bytes = New-Object byte[] ($Text.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Text.Substring(2 * $i, 2), 16) }
+    , $bytes
+}
+
+function Invoke-InternxtApi {
+    # Returns the HTTP status and, if it is successful, the JSON answer. ImageCheckTimeoutSec applies to each request.
+    param([string]$Path, [string[]]$Header = @(), [string]$Body = '')
+    $page = Join-Path $env:TEMP ('i-{0}.json' -f [Guid]::NewGuid().ToString('N'))
+    $headerFile = "$page.txt"
+    $quote = { param($text) '"{0}"' -f ($text -replace '\\', '\\' -replace '"', '\"') }
+    $option = @('silent', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 1000000',
+        "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($headerFile -replace '\\', '/')`"")
+    if ($Body) { $Header += 'Content-Type: application/json; charset=utf-8'; $option += "data = $(& $quote $Body)" }
+    $option += @($Header | ForEach-Object { "header = $(& $quote $_)" })
+    try {
+        $result = Invoke-Curl -Url ($InternxtApiUrl.TrimEnd('/') + $Path) -SampleFile $page -HeaderFile $headerFile -SampleByte ([long]::MaxValue) -Option $option -PublicServer
+        $status = Get-HttpStatus -HeaderFile $headerFile
+        if ($result.ExitCode -ne 0 -and $status -ge 400) { return New-Object psobject -Property @{ Status = $status; Data = $null } }
+        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $page)) {
+            Stop-Install -Code 10008 -Message "the Internxt API did not answer (curl $($result.ExitCode)): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')"
+        }
+        try { $data = [IO.File]::ReadAllText($page) | ConvertFrom-Json } catch { Stop-Install -Code 10008 -Message 'the Internxt API gave an answer that is not JSON' }
+        New-Object psobject -Property @{ Status = $status; Data = $data }
+    } finally { Remove-Item -LiteralPath $page, $headerFile -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Get-InternxtLink {
+    # Name, size, temporary address, and decryption data of a shared file. The address expires: a new one is requested for each download attempt.
+    param([string]$Url)
+    $share = Get-InternxtShare -Url $Url
+    $simple = @("x-share-code: $($share.Code)")
+    $full = $simple + 'internxt-client: powershell-script' + 'internxt-version: 1.0.0'
+
+    # The first form is the one of the official client. The others are fallbacks.
+    $meta = $null; $status = @()
+    foreach ($form in @{ Header = $full; Query = '' }, @{ Header = $simple; Query = '' }, @{ Header = @(); Query = "?code=$([Uri]::EscapeDataString($share.Code))" }) {
+        $answer = Invoke-InternxtApi -Path "/drive/sharings/$($share.Id)/meta$($form.Query)" -Header $form.Header
+        if ($answer.Data) { $meta = $answer.Data; break }
+        $status += $answer.Status
+    }
+    if (-not $meta) { Stop-Install -Code 10008 -Message "Internxt refused the link (HTTP $($status -join ', ')). Check that it still exists and has no password" }
+    $item = Get-JsonValue -Object $meta -Name 'item'
+    $uuid = [string](Get-JsonValue -Object $item -Name 'uuid')
+    if (-not $uuid) { $uuid = [string](Get-JsonValue -Object $meta -Name 'itemId') }
+    $size = [long](Get-JsonValue -Object $item -Name 'size')
+    if (-not $uuid -or $size -le 0) { Stop-Install -Code 10008 -Message 'Internxt did not give the identifier or the size of the file' }
+
+    $body = ConvertTo-Json -InputObject @{ type = 'file'; fileUuids = @($uuid) } -Compress
+    $links = $null; $status = @()
+    foreach ($header in $full, $simple) {
+        $answer = Invoke-InternxtApi -Path "/drive/sharings/public/$($share.Id)/download-links" -Header $header -Body $body
+        if ($answer.Data) { $links = $answer.Data; break }
+        $status += $answer.Status
+    }
+    if (-not $links) { Stop-Install -Code 10008 -Message "Internxt did not give a download address (HTTP $($status -join ', '))" }
+    $link = @(Get-JsonValue -Object $links -Name 'links') | Select-Object -First 1
+    $address = @(Get-JsonValue -Object $link -Name 'urls' | Where-Object { $_ })
+    if ($address.Count -ne 1) { Stop-Install -Code 10008 -Message "Internxt gave $($address.Count) download addresses, and exactly one was expected" }
+    $key = [string](Get-JsonValue -Object $link -Name 'encryptionKey')
+    $index = [string](Get-JsonValue -Object $link -Name 'index')
+    if ($key -notmatch '^[0-9a-fA-F]{64}$' -or $index -notmatch '^[0-9a-fA-F]{32,}$') { Stop-Install -Code 10008 -Message 'Internxt gave decryption data in an unknown format' }
+
+    $name = [string](Get-JsonValue -Object $item -Name 'plainName')
+    $type = [string](Get-JsonValue -Object $item -Name 'type')
+    if ($type) { $name = "$name.$type" }
+    New-Object psobject -Property @{ Name = ($name -replace '[\x00-\x1F\x7F\\/:*?"<>|]', ''); Size = $size; Url = [string]$address[0]; Key = $key; Index = $index }
+}
+
+function Unprotect-InternxtFile {
+    # Decrypts a file in place, so it needs no extra space. .NET has no CTR mode: the key stream is the counter encrypted with ECB.
+    # Like Get-NetworkApi, it does without the C# compiler. A PowerShell loop over every byte would take hours, so BitArray does the XOR.
+    # Each 1 MB block holds the 65536 values of the last two bytes of the counter: from one block to the next, only the first 14 bytes change.
+    # Offset: position in the shared file of the first byte of Path, when it is only a part.
+    param([string]$Path, [string]$Key, [string]$Index, [long]$Offset = 0)
+    $blockSize = 1MB
+    $low = New-Object byte[] $blockSize
+    for ($i = 0; $i -lt 65536; $i++) { $low[16 * $i + 14] = $i -shr 8; $low[16 * $i + 15] = $i -band 255 }
+    $lowBits = New-Object Collections.BitArray -ArgumentList (, $low)
+    $counter = ConvertFrom-HexText -Text $Index.Substring(0, 32)
+    # The counter goes up by one every 16 bytes.
+    $carry = $Offset -shr 4
+    for ($i = 15; $i -ge 0 -and $carry -gt 0; $i--) { $carry += $counter[$i]; $counter[$i] = [byte]($carry -band 255); $carry = $carry -shr 8 }
+    $skip = 16 * (256 * $counter[14] + $counter[15]) + [int]($Offset -band 15)   # The first block starts at the initial value of the counter
+    $counter[14] = 0; $counter[15] = 0
+    $plain = New-Object byte[] $blockSize; $mask = New-Object byte[] $blockSize; $data = New-Object byte[] $blockSize
+    $aes = [Security.Cryptography.Aes]::Create()
+    $stream = $null
+    try {
+        $aes.Mode = 'ECB'; $aes.Padding = 'None'; $aes.Key = ConvertFrom-HexText -Text $Key
+        $encryptor = $aes.CreateEncryptor()
+        $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite)
+        while ($true) {
+            $count = 0
+            while ($skip + $count -lt $blockSize -and ($read = $stream.Read($data, $skip + $count, $blockSize - $skip - $count)) -gt 0) { $count += $read }
+            if ($count -eq 0) { break }
+            # Counters of this block: the 14 high bytes, repeated, plus the low ones.
+            [Buffer]::BlockCopy($counter, 0, $plain, 0, 16)
+            for ($length = 16; $length -lt $blockSize; $length *= 2) { [Buffer]::BlockCopy($plain, 0, $plain, $length, $length) }
+            $bits = New-Object Collections.BitArray -ArgumentList (, $plain)
+            [void]$bits.Xor($lowBits)
+            $bits.CopyTo($plain, 0)
+            [void]$encryptor.TransformBlock($plain, 0, $blockSize, $mask, 0)
+            $bits = New-Object Collections.BitArray -ArgumentList (, $data)
+            [void]$bits.Xor((New-Object Collections.BitArray -ArgumentList (, $mask)))
+            $bits.CopyTo($data, 0)
+            [void]$stream.Seek(-$count, [IO.SeekOrigin]::Current)
+            $stream.Write($data, $skip, $count)
+            $skip = 0
+            for ($i = 13; $i -ge 0; $i--) { if ($counter[$i] -eq 255) { $counter[$i] = 0 } else { $counter[$i]++; break } }
+        }
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $aes.Dispose()
+    }
+}
+
+function Resolve-InternxtImage {
+    # Image behind an Internxt link: Name, Location, and Size. The first bytes are downloaded and decrypted, so a wrong key or link never costs a format.
+    param([string]$Url)
+    $link = Get-InternxtLink -Url $Url
+    Write-InstallLog -Message ('Internxt file: {0} ({1:N1} GB)' -f $link.Name, ($link.Size / 1GB))
+    $size = Test-UrlImage -Url $link.Url -InternxtLink $link
+    if ($size -gt 0 -and $size -ne $link.Size) { Stop-Install -Code 10008 -Message "the stored file has $size bytes, and Internxt reports $($link.Size)" }
+    New-Object psobject -Property @{ Name = $link.Name; Location = $Url; Size = $link.Size }
+}
+
+function Save-InternxtImage {
+    # Downloads and decrypts. Each retry gets a new temporary address and resumes the download from where it stopped.
+    param([string]$Url, [string]$Destination)
+    for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
+        if ($attempt -gt 1) { Start-Sleep -Seconds 5 }
+        Write-InstallLog -Message "Downloading $(Get-SafeUrl -Url $Url) (attempt $attempt of $DownloadRetry)"
+        try { $link = Get-InternxtLink -Url $Url }
+        catch { $script:ExitCode = 0; Write-InstallLog -Level WARN -Message $_.Exception.Message; continue }
+        $have = if ([IO.File]::Exists($Destination)) { (New-Object IO.FileInfo($Destination)).Length } else { [long]0 }
+        if ($have -lt $link.Size) {
+            $option = @("output = `"$($Destination -replace '\\', '/')`"", 'speed-limit = 1024', 'speed-time = 120')
+            if ($have) { $option += 'continue-at = -' }
+            $code = (Invoke-Curl -Url $link.Url -Option $option -ShowProgress -PublicServer).ExitCode
+            if ($code -ne 0) { Write-InstallLog -Level WARN -Message "curl exited with code $code." }
+            if (@(33, 36) -contains $code) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }   # The server does not support resuming
+            $have = if ([IO.File]::Exists($Destination)) { (New-Object IO.FileInfo($Destination)).Length } else { [long]0 }
+            if ($code -eq 0 -and $have -lt $link.Size) { Write-InstallLog -Level WARN -Message "The download is incomplete: $have of $($link.Size) bytes." }
+        }
+        if ($have -eq $link.Size) {
+            Write-InstallLog -Message 'Decrypting the image. This may take several minutes...'
+            Unprotect-InternxtFile -Path $Destination -Key $link.Key -Index $link.Index
+            return
+        }
+        if ($have -gt $link.Size) {
+            Write-InstallLog -Level WARN -Message "The file has $have bytes, and $($link.Size) were expected. It is downloaded again."
+            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Stop-Install -Code 10013 -Message "Could not download the image from $(Get-SafeUrl -Url $Url)."
 }
 #endregion
 
@@ -2498,9 +2790,14 @@ function ConvertFrom-PreparedText {
     foreach ($property in $data.Setting.PSObject.Properties) { $setting[$property.Name] = $property.Value }
     $server = @{}
     foreach ($item in @($data.ServerCredential | Where-Object { $_ })) { $server[[string]$item.Server] = New-AccountCredential -User $item.User -Secret $item.Password }
+    # Without a domain it is null, or an empty object.
+    $user = [string](Get-JsonValue -Object $data.DomainCredential -Name 'User')
+    $account = if ($user) { New-AccountCredential -User $user -Secret $data.DomainCredential.Password } else { $null }
     New-Object psobject -Property @{
         Letter = $Letter; Created = [string]$data.Created; Setting = $setting; Disk = $data.Disk; ServerCredential = $server; WifiProfile = [string]$data.WifiProfile
-        DomainName = [string]$setting['DomainName']; DomainCredential = $(if ($data.DomainCredential) { New-AccountCredential -User $data.DomainCredential.User -Secret $data.DomainCredential.Password })
+        Image = (Get-JsonValue -Object $data -Name 'Image')
+        RootCertificate = @(Get-JsonValue -Object $data -Name 'RootCertificate' | Where-Object { $_ })
+        DomainName = [string]$setting['DomainName']; DomainCredential = $account
     }
 }
 
@@ -2514,15 +2811,78 @@ function Find-PreparedInstall {
     }
 }
 
-function Get-PreparedPlan {
-    # The disk is recognized by its GPT identifier and size, and the partition by its own identifier: the numbers can change from Windows to WinPE.
-    param([object[]]$Inventory)
+function Write-PreparedProblem {
+    # The menu appears instead of the prepared installation: says why, so that nobody has to guess. If the answers are there and cannot be used,
+    # waits for a decision (only with the menu: an unattended installation never stops here).
+    param([string]$ScriptDirectory)
+    $staged = $false
+    foreach ($logical in @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 3 })) {
+        $letter = ([string]$logical.DeviceID).TrimEnd(':')
+        if (-not (Test-VolumeFile -Letter $letter -Path "\$($script:PreparedFolder)\boot.json")) { continue }
+        $staged = $true
+        if (-not (Test-VolumeFile -Letter $letter -Path "\$($script:PreparedFolder)\install.dat")) {
+            Write-InstallLog -Level WARN -Message "The prepared reinstallation on ${letter}: was already used or canceled: its answers are valid only once. Prepare it again from Windows, or answer the questions here."
+        } elseif ($DiskMode -eq 'Menu') {
+            Write-Host '  The answers given in Windows CANNOT BE USED. The reason is in the line above.' -ForegroundColor Red
+            if ((Read-Choice -Prompt '  1 = answer everything here, 0 = exit without changing anything' -Valid '0', '1') -eq '0') { Stop-Install -Code 10024 -Message 'The prepared answers cannot be used. No disk was modified.' }
+        }
+    }
+    if (-not $staged) { Write-InstallLog -Message "There is no prepared reinstallation: the settings of $ScriptDirectory are used." }
+}
+
+function Get-PreparedDiskNumber {
+    # The disk is recognized by its GPT identifier and size: the numbers can change from Windows to WinPE.
     $wanted = $script:Prepared.Disk
     $found = @(Get-Disk | Where-Object { [string]$_.Guid -eq [string]$wanted.Guid -and [long]$_.Size -eq [long]$wanted.Size })
     if ($found.Count -ne 1) { Stop-Install -Code 10024 -Message "The disk chosen in the previous Windows was found $($found.Count) times. No disk was modified. To choose it by hand, run the script with -IgnorePrepared -DiskMode Menu." }
-    $target = $Inventory | Where-Object { $_.Number -eq [int]$found[0].Number } | Select-Object -First 1
+    [int]$found[0].Number
+}
+
+function Get-PreparedImagePartition {
+    # Partition with the image that Start-WinReinstall.ps1 left, by its GPT identifier.
+    param([int]$DiskNumber)
+    $found = @(Get-Partition -DiskNumber $DiskNumber | Where-Object { [string]$_.Guid -eq [string]$script:Prepared.Image.PartitionGuid })
+    $info = if ($found.Count -eq 1) { Get-PartitionInfo -Number $DiskNumber | Where-Object { $_.Number -eq [int]$found[0].PartitionNumber } }
+    if (-not $info) { Stop-Install -Code 10024 -Message 'The partition with the image that was prepared in Windows was not found. No disk was modified.' }
+    $info
+}
+
+function Resolve-PreparedImage {
+    # Image that Start-WinReinstall.ps1 copied or downloaded. It was checked then, and it is checked again: hours may have passed.
+    $wanted = $script:Prepared.Image
+    $number = Get-PreparedDiskNumber
+    $info = Get-PreparedImagePartition -DiskNumber $number
+    $letter = $info.Letter
+    if (-not $letter) {
+        $letter = Get-FreeDriveLetter
+        try { Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $info.Number -AccessPath "${letter}:" }
+        catch { Stop-Install -Code 10008 -Message "The partition with the prepared image cannot be opened: $($_.Exception.Message). No disk was modified." }
+        [void](Get-PSDrive -PSProvider FileSystem)
+    }
+    $file = "${letter}:$($wanted.Path)"
+    $size = if ([IO.File]::Exists($file)) { [long](New-Object IO.FileInfo($file)).Length } else { [long]-1 }
+    if ($size -ne [long]$wanted.Size) { Stop-Install -Code 10008 -Message "The prepared image is not on the disk, or its size is not the expected one ($file). No disk was modified." }
+    $trust = New-Object psobject -Property @{ Hash = @($wanted.Hash | Where-Object { $_ }); Algorithm = [string]$wanted.Algorithm; Signed = [bool]$wanted.Signed }
+    if ($SignatureMode -eq 'Required' -and -not $trust.Signed) { Stop-Install -Code 10020 -Message 'The prepared image has no verified signature. No disk was modified.' }
+    Write-InstallLog -Message "Image prepared in the previous Windows: $($wanted.Name). It needs no network."
+    $detail = Get-ImageDetail -Path $file
+    Assert-ImageHash -Path $file -Trust $trust
+    $script:ExitCode = 0
+    New-Object psobject -Property @{ Type = 'Disk'; Name = [string]$wanted.Name; Location = $file; Size = $size; Detail = $detail; Trust = $trust; Verified = $true }
+}
+
+function Get-PreparedPlan {
+    # The partition is also recognized by its identifier.
+    param([object[]]$Inventory)
+    $wanted = $script:Prepared.Disk
+    $number = Get-PreparedDiskNumber
+    $target = $Inventory | Where-Object { $_.Number -eq $number } | Select-Object -First 1
     if ($target.Reason) { Stop-Install -Code 10005 -Message "Disk $($target.Number) cannot be used: $($target.Reason)." }
-    if ($DiskMode -eq 'Format') { return New-Object psobject -Property @{ Action = 'Format'; Disk = $target; Partition = $null; ReserveMB = (Get-ReserveMB -Disk $target -Enabled ([bool]$SsdOverprovision)) } }
+    if ($DiskMode -eq 'Format') {
+        $image = Get-JsonValue -Object $script:Prepared -Name 'Image'
+        $keep = if ($image -and $image.Separate) { Get-PreparedImagePartition -DiskNumber $number } else { $null }
+        return New-Object psobject -Property @{ Action = 'Format'; Disk = $target; Partition = $null; ReserveMB = (Get-ReserveMB -Disk $target -Enabled ([bool]$SsdOverprovision)); ImagePartition = $keep }
+    }
 
     $partition = @(Get-Partition -DiskNumber $target.Number | Where-Object { [string]$_.Guid -eq [string]$wanted.PartitionGuid })
     $info = if ($partition.Count -eq 1) { Get-PartitionInfo -Number $target.Number | Where-Object { $_.Number -eq [int]$partition[0].PartitionNumber } }
@@ -2835,24 +3195,29 @@ function Get-UnattendedPlan {
     Stop-Install -Code 10005 -Message "Disk $($target.Number) has data but no Windows to move. Use DiskMode Menu or Format."
 }
 
-function Assert-NotJustInstalled {
-    # Prevents the loop: install, restart, boot from USB again, and reinstall.
+function Get-HoursSinceInstall {
+    # Hours since this script installed Windows on one of these partitions. Nothing if it was longer than ReinstallGuardHours ago.
     param([AllowEmptyCollection()] [AllowNull()] [object[]]$Partition)
     if ($ReinstallGuardHours -le 0) { return }
     foreach ($item in @($Partition | Where-Object { $_ -and $_.HasWindows })) {
         $marker = "$($item.Letter):\Windows\Panther\Win-Install.done"
         if (-not (Test-Path -LiteralPath $marker)) { continue }
         $hours = [Math]::Abs(((Get-Date) - (Get-Item -LiteralPath $marker -Force).LastWriteTime).TotalHours)
-        if ($hours -lt $ReinstallGuardHours) {
-            Stop-Install -Code 10019 -Message ('Windows was installed here {0:N1} h ago. Remove the USB drive and restart. To reinstall anyway, use ReinstallGuardHours 0.' -f $hours)
-        }
+        if ($hours -lt $ReinstallGuardHours) { return $hours }
     }
+}
+
+function Assert-NotJustInstalled {
+    # Prevents the loop: install, restart, boot from USB again, and reinstall.
+    param([AllowEmptyCollection()] [AllowNull()] [object[]]$Partition)
+    $hours = Get-HoursSinceInstall -Partition $Partition
+    if ($null -ne $hours) { Stop-Install -Code 10019 -Message ('Windows was installed here {0:N1} h ago. Remove the USB drive and restart. To reinstall anyway, use ReinstallGuardHours 0.' -f $hours) }
 }
 
 function Assert-PlanFeasible {
     # Space and boot checks, before modifying anything.
     param([psobject]$Plan, [long]$RequiredBytes)
-    if ($Plan.Action -eq 'Format') { $available = [long](Get-WindowsPartitionMB -Disk $Plan.Disk -ReserveMB $Plan.ReserveMB) * 1MB }
+    if ($Plan.Action -eq 'Format') { $available = [long](Get-FirstWindowsMB -Disk $Plan.Disk -ReserveMB $Plan.ReserveMB -ImagePartition (Get-JsonValue -Object $Plan -Name 'ImagePartition')) * 1MB }
     else {
         $available = if ($Plan.Action -eq 'WindowsOld') { $Plan.Partition.Free } else { $Plan.Partition.Size }
         if ([string](Get-Disk -Number $Plan.Disk.Number).PartitionStyle -ne 'GPT') { Stop-Install -Code 10011 -Message 'The disk uses MBR and cannot boot in UEFI mode unless it is completely erased.' }
@@ -2871,15 +3236,21 @@ function Initialize-Target {
     $disk = $Plan.Disk
     if ($Plan.Action -eq 'Format') {
         $letters = @(Get-FreeDriveLetter -Count 3)
-        $windowsMB = Get-WindowsPartitionMB -Disk $disk -ReserveMB $Plan.ReserveMB
-        Write-InstallLog -Message "Erasing and partitioning disk $($disk.Number)"
-        Invoke-DiskPart -Disk $disk -Command @(Get-DiskPartLayout -WindowsMB $windowsMB -WindowsLetter $letters[0] -SystemLetter $letters[1] -RecoveryLetter $letters[2])
-        if ($Plan.ReserveMB) {
-            # Quick format sends TRIM, so the SSD knows the reserved area is free. No noerr: if creation fails, diskpart stops.
-            Invoke-DiskPart -Disk $disk -AllowFailure -Command 'create partition primary', 'format quick fs=ntfs', 'delete partition override'
-            Write-InstallLog -Message ('SSD reserve: {0:N0} GB unpartitioned.' -f ($Plan.ReserveMB / 1024))
+        $keep = Get-JsonValue -Object $Plan -Name 'ImagePartition'
+        $layout = @{ WindowsMB = (Get-FirstWindowsMB -Disk $disk -ReserveMB $Plan.ReserveMB -ImagePartition $keep); WindowsLetter = $letters[0]; SystemLetter = $letters[1]; RecoveryLetter = $letters[2] }
+        $target = @{ Windows = $letters[0]; System = $letters[1]; Recovery = '' }
+        if ($keep) {
+            $keep = Find-ImagePartition -Disk $disk -Info $keep
+            Write-InstallLog -Message "Erasing and partitioning disk $($disk.Number). Only the partition with the image is kept, until Windows has been applied."
+            $others = @(Get-PartitionInfo -Number $disk.Number | Where-Object { $_.Number -ne $keep.Number } | ForEach-Object { $_.Number })
+            Invoke-DiskPart -Disk $disk -Command @(Get-DiskPartLayout @layout -KeepImage -DeletePartition $others)
+            [void](Find-ImagePartition -Disk $disk -Info $keep)
+        } else {
+            Write-InstallLog -Message "Erasing and partitioning disk $($disk.Number)"
+            Invoke-DiskPart -Disk $disk -Command @(Get-DiskPartLayout @layout)
+            Clear-SsdReserve -Disk $disk -ReserveMB $Plan.ReserveMB
+            if ($RecoveryPartitionMB -gt 0) { $target.Recovery = $letters[2] }
         }
-        $target = @{ Windows = $letters[0]; System = $letters[1]; Recovery = $(if ($RecoveryPartitionMB -gt 0) { $letters[2] } else { '' }) }
     } else {
         $esp = Get-PartitionInfo -Number $disk.Number | Where-Object { $_.GptType -eq $script:EspType } | Select-Object -First 1
         $target = @{ System = (Get-PartitionLetter -Disk $disk -Info $esp); Windows = ''; Recovery = '' }
@@ -2897,6 +3268,35 @@ function Initialize-Target {
     }
     foreach ($letter in @($target.Windows, $target.System)) { Assert-TargetVolume -Disk $disk -Letter $letter }
     $target
+}
+
+function Complete-Target {
+    # Deletes the temporary partition with the image, gives its space to Windows, and creates the recovery partition and the SSD reserve.
+    # Windows is already installed: a problem here is a warning. Returns the letter of the recovery partition, if there is one.
+    param([psobject]$Plan, [string]$WindowsLetter)
+    $keep = Get-JsonValue -Object $Plan -Name 'ImagePartition'
+    if (-not $keep) { return }
+    $disk = $Plan.Disk
+    try {
+        $keep = Find-ImagePartition -Disk $disk -Info $keep
+        $windows = Get-PartitionInfo -Number $disk.Number | Where-Object { $_.Letter -eq $WindowsLetter }
+        $command = @("select partition $($keep.Number)", 'delete partition override')
+        $extraMB = (Get-WindowsPartitionMB -Disk $disk -ReserveMB $Plan.ReserveMB) - [int][Math]::Floor($windows.Size / 1MB)
+        if ($extraMB -gt 0) { $command += "select partition $($windows.Number)", "extend size=$extraMB" }
+        Invoke-DiskPart -Disk $disk -Command $command
+        Write-InstallLog -Message 'The temporary partition with the image was deleted, and its space is used.'
+        $letter = ''
+        if ($RecoveryPartitionMB -gt 0) {
+            $windows = Get-PartitionInfo -Number $disk.Number | Where-Object { $_.Letter -eq $WindowsLetter }
+            $letter = Get-FreeDriveLetter
+            Invoke-DiskPart -Disk $disk -Command @(Get-RecoveryLayout -Letter $letter -OffsetMB ([long][Math]::Ceiling(($windows.Offset + $windows.Size) / 1MB)))
+        }
+        Clear-SsdReserve -Disk $disk -ReserveMB $Plan.ReserveMB
+        $letter
+    } catch {
+        $script:ExitCode = 0
+        Write-InstallLog -Level WARN -Message "Windows is installed, but the partitions could not be finished: $($_.Exception.Message). The space can be used later from Disk Management."
+    }
 }
 
 function Install-WindowsImage {
@@ -3020,6 +3420,7 @@ $restart = $false
 
 try {
     $script:LogFile = Join-Path $env:TEMP ('Win-Install-{0}-{1:yyyyMMdd-HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
+    Write-InstallLog -Message "Running $PSCommandPath"
 
     # --- Configuration: command line > JSON > param() defaults ---
     if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'Win-Install.json' }
@@ -3064,9 +3465,11 @@ try {
         }
         foreach ($name in @($script:Prepared.ServerCredential.Keys)) { $script:ServerCredential[$name] = $script:Prepared.ServerCredential[$name] }
         Set-StagedDisk -Letter $script:Prepared.Letter
+        if ($ImageUrl) { Import-PublicRoot -Certificate $script:Prepared.RootCertificate }
     }
     # Without valid answers, only a person in front of the menu can choose that disk.
     elseif ($DiskMode -eq 'Menu') { Set-StagedDisk }
+    if (-not $script:Prepared -and -not $IgnorePrepared) { Write-PreparedProblem -ScriptDirectory $PSScriptRoot }
 
     if (-not $UnattendPath -and -not $PSBoundParameters.ContainsKey('UnattendPath') -and -not $settings.ContainsKey('UnattendPath')) {
         $UnattendPath = Get-DefaultUnattend -ScriptDirectory $PSScriptRoot
@@ -3076,11 +3479,12 @@ try {
     # --- The script is on a disk that can be formatted: continue from RAM ---
     $relocationDisk = if ($RelocateScript) { Get-RelocationDisk -ScriptDirectory $PSScriptRoot } else { -1 }
     if ($relocationDisk -ge 0) {
-        Write-InstallLog -Level WARN -Message "The script is on disk $relocationDisk. Copying it to RAM so that disk can be used. An image stored on it will not be used."
+        Write-InstallLog -Level WARN -Message "The script is on disk $relocationDisk. Copying it to RAM so that disk can be used.$(if (-not (Get-JsonValue -Object $script:Prepared -Name 'Image')) { ' An image stored on it will not be used.' })"
         $copy = Copy-ScriptToMemory -ScriptFile $PSCommandPath -ConfigFile $ConfigPath -AnswerPath $UnattendPath -Destination (Join-Path $env:TEMP 'Win-Install.run')
         $arguments = @{}
         foreach ($name in $PSBoundParameters.Keys) { $arguments[$name] = $PSBoundParameters[$name] }
         foreach ($name in $copy.Parameter.Keys) { $arguments[$name] = $copy.Parameter[$name] }
+        if (-not $script:Prepared) { $arguments['IgnorePrepared'] = $true }   # Already explained and decided here
         $env:WINPE_MEDIA = Split-Path -Path $copy.Script -Parent
         Set-Location -LiteralPath $env:WINPE_MEDIA
         [Environment]::CurrentDirectory = $env:WINPE_MEDIA
@@ -3126,6 +3530,12 @@ try {
     Show-DiskList -Inventory $inventory
     foreach ($disk in $inventory) { Write-InstallLog -Level DEBUG -Message "Disk $($disk.Number): $($disk.Fingerprint) | $($disk.BusType) | SSD=$($disk.IsSsd) | $($disk.Reason)" }
     Assert-TargetAvailable -Inventory $inventory
+    if ($DiskMode -eq 'Menu') {
+        foreach ($disk in @($inventory | Where-Object { -not $_.Reason })) {
+            $hours = Get-HoursSinceInstall -Partition @(Get-PartitionInfo -Number $disk.Number)
+            if ($null -ne $hours) { Write-InstallLog -Level WARN -Message ('Windows was installed on disk {0} only {1:N1} h ago, and WinPE started again. To start that Windows, close this window, remove the media (USB or ISO), and restart.' -f $disk.Number, $hours) }
+        }
+    }
 
     $unattendFile = $null
     if ($UnattendPath) {
@@ -3172,7 +3582,10 @@ try {
     $confirmed = $DiskMode -eq 'Menu' -or (Wait-Countdown -Seconds $CountdownSec)
     # The prepared answers are valid only once, also if the installation is canceled here.
     if ($script:Prepared) { Remove-ProtectedFile -Directory (Get-PreparedDirectory -Letter $script:Prepared.Letter) -Name 'install' }
-    if (-not $confirmed) { Stop-Install -Code 10018 -Message 'Canceled by the user. No disk was modified.' }
+    if (-not $confirmed) {
+        $image = Get-JsonValue -Object $script:Prepared -Name 'Image'
+        Stop-Install -Code 10018 -Message "Canceled by the user. No disk was modified.$(if ($image) { ' To delete the image that was left on the disk, start Windows and run Start-WinReinstall.ps1 -Cancel.' })"
+    }
 
     # --- The disk is modified from here on ---
     $target = Initialize-Target -Plan $plan
@@ -3193,6 +3606,7 @@ try {
     $script:OldState = $null   # New Windows ready: no longer undone
     $finishedLetter = $target.Windows
     if ($script:Prepared) { Remove-PreparedBoot -Letter $target.Windows -SystemLetter $target.System }
+    if (Get-JsonValue -Object $plan -Name 'ImagePartition') { $target.Recovery = [string](Complete-Target -Plan $plan -WindowsLetter $target.Windows) }
     if ($target.Recovery) { Install-RecoveryImage -WindowsLetter $target.Windows -RecoveryLetter $target.Recovery }
     [void][IO.Directory]::CreateDirectory("$($target.Windows):\Windows\Panther")
     [IO.File]::WriteAllText("$($target.Windows):\Windows\Panther\Win-Install.done", (Get-Date -Format 's'))

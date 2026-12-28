@@ -1,4 +1,4 @@
-Win-Install 1.0.0 - Windows 10/11 installation from WinPE
+Win-Install 1.1.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -17,13 +17,15 @@ Quick path
 2. Prepare the Windows image and, optionally, sign it.
 3. Edit Media\scripts\Win-Install.json.
 4. If the image comes from an HTTPS server with your own CA or a self-signed
-   certificate, copy that certificate to Media\scripts\certs.
+   certificate, copy that certificate to Media\scripts\certs. Internxt does
+   not need any.
 5. Copy Media\scripts to the root of the media.
 6. Follow the tests in section 10 of the guide.
 
 What it does
 - Installs from a menu or unattended, with the image on the media, on an HTTPS
-  server, or on an SMB share. Checks the signature or the hash of the image.
+  server, on an SMB share, or in Internxt (share link of the file). Checks the
+  signature or the hash of the image.
 - Computer name: the menu shows the serial number and suggests a name.
   In unattended mode, use ComputerName, for example "PC-%SERIAL%".
 - Domain join: the technician types the account, and it is checked with a
@@ -36,8 +38,14 @@ What it does
   and restarts into an unattended installation. To undo it: -Cancel.
   Put WinPE-Custom.iso next to the scripts, or extracted in a subfolder: it is
   mounted automatically. If it is not found, the script asks for its path.
-- If the web server does not support partial downloads, that script cannot list
-  the editions: it warns and asks for the index, without checking it.
+  Image: a .wim or .esd next to that script is used first, and nothing is
+  downloaded. Otherwise, the image of Win-Install.json is downloaded before the
+  restart. To download it in WinPE instead: "DownloadImageIn": "WinPE".
+  The copy of WinPE that it prepares runs only the scripts and the settings of
+  that folder, even if a USB drive or another disk also has a "scripts" folder.
+- If the web server does not support partial downloads, the editions are listed
+  after the download. If the image is downloaded in WinPE, that script warns and
+  asks for the index, without checking it.
 
 The automated tests pass, but no complete installation has been validated yet
 on real computers or with a real domain. Complete the tests in the guide before
