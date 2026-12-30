@@ -12,7 +12,7 @@
     2. Finds the WinPE made with New-CustomWinPE.ps1: on the connected media, or next to the scripts as an ISO (it is mounted and dismounted
        automatically), an extracted ISO, or boot.wim. If it is not there, asks for its path.
     3. Finds the image. A .wim or .esd file next to this script is used first, and then nothing is downloaded. Otherwise, uses the sources of
-       Win-Install.json: asks for the accounts of the servers, checks the signature, and asks for the edition.
+       Win-Install.json: asks for the accounts of the servers, which image to use if there are several, and the edition, and checks the signature.
     4. Asks what to do with the disk, for the computer name (shows the serial number), and for the domain and its account, which it checks.
        With DiskMode Format or WindowsOld it does not ask about the disk, and a countdown replaces the confirmation word.
     5. Shows the summary and asks for confirmation. Up to this point, nothing has changed.
@@ -28,7 +28,7 @@
     If anything does not match in WinPE, the installation stops without modifying the disk.
 
     Requirements: Windows 10/11 x64 with UEFI, Windows PowerShell 5.1, and a WinPE built with New-CustomWinPE.ps1.
-    Version     : 2.0.0 (2026-12-30)
+    Version     : 2.1.0 (2026-12-30)
     Author      : <fill in>
 
     Exit codes: the same as Win-Install.ps1. The most common here:
@@ -294,7 +294,7 @@ function Resolve-FolderImage {
     $files = @(Get-DirectoryImage -Path $PSScriptRoot | Where-Object { $_.Name -like $ImageFilter -and @('boot.wim', 'winre.wim') -notcontains $_.Name })
     if ($files.Count -eq 0) { return }
     try {
-        $file = Select-ImageFile -File $files -Origin $PSScriptRoot
+        $file = Select-ImageFile -File @(Select-FolderImage -File $files -Origin $PSScriptRoot) -Origin $PSScriptRoot
         Write-InstallLog -Message "Image next to the script: $($file.Name). Nothing is downloaded."
         $trust = Resolve-ImageTrust -Name $file.Name -ImageLocation $file.Location -Size $file.Size
         $detail = Get-ImageDetail -Path $file.Location
@@ -333,14 +333,14 @@ function Get-UrlRange {
 }
 
 function ConvertFrom-WimXml {
-    # Editions described inside a WIM or ESD, with the same names that Get-WindowsImage uses.
+    # Editions described inside a WIM or ESD, with the same properties that Get-WindowsImage uses. OtherName: see Test-EditionName.
     param([string]$Text)
     $document = New-Object Xml.XmlDocument
     $document.LoadXml($Text.Trim([char]0xFEFF, [char]0))
     foreach ($image in $document.SelectNodes('/WIM/IMAGE')) {
         $read = { param($Path) $node = $image.SelectSingleNode($Path); if ($node) { $node.InnerText } else { '' } }
         New-Object psobject -Property @{
-            ImageIndex = [int]$image.GetAttribute('INDEX'); ImageName = (& $read 'NAME'); ExpandedSize = [long]('0' + (& $read 'TOTALBYTES'))
+            ImageIndex = [int]$image.GetAttribute('INDEX'); ImageName = (& $read 'NAME'); OtherName = (& $read 'DISPLAYNAME'); ExpandedSize = [long]('0' + (& $read 'TOTALBYTES'))
             EditionId = (& $read 'WINDOWS/EDITIONID'); Architecture = (& $read 'WINDOWS/ARCH'); InstallationType = (& $read 'WINDOWS/INSTALLATIONTYPE')
         }
     }
@@ -374,7 +374,7 @@ function Select-UnlistedImage {
         Write-InstallLog -Level WARN -Message "$(if ($ImageIndex -gt 0) { "Index $ImageIndex" } else { "'$ImageName'" }) of Win-Install.json is used without checking it. If the image does not have it, the installation stops after preparing the disk."
         return
     }
-    if ($script:ChosenName) { Write-InstallLog -Level WARN -Message "'$($script:ChosenName)', chosen in another source, will be looked for after downloading it."; return }
+    if ($script:ChosenName) { Write-InstallLog -Level WARN -Message "'$(@($script:ChosenName)[0])', chosen in another source, will be looked for after downloading it."; return }
     Write-InstallLog -Level WARN -Message 'Type the index of the edition. It CANNOT BE CHECKED now: if the image does not have it, the installation stops after preparing the disk.'
     Write-Host '  To see the indexes, on the computer that has the image:  Get-WindowsImage -ImagePath install.wim'
     while ($true) {
@@ -653,9 +653,10 @@ function ConvertTo-PreparedText {
         switch ($item.Type) { 'Media' { $setting.ImagePath = $item.Location.Substring(2) } 'Url' { $setting.ImageUrl = $item.Location } 'Smb' { $setting.ImageSmbPath = $item.Location } }
     }
     # The index is valid only if it is known in every source and is the same. Otherwise, the name identifies the edition.
-    # Without either, what Win-Install.json says is used.
+    # Without either, what Win-Install.json says is used. The name that Windows shows goes before the one read from a web list, because WinPE will
+    # compare it with what Windows shows there, and they can be different.
     $details = @($Source | ForEach-Object { $_.Detail } | Where-Object { $_ })
-    $names = @($details | ForEach-Object { $_.Name } | Where-Object { $_ })
+    $names = @(@($Source | Where-Object { $_.Type -ne 'Url' }) + @($Source | Where-Object { $_.Type -eq 'Url' }) | ForEach-Object { $_.Detail } | Where-Object { $_ } | ForEach-Object { $_.Name } | Where-Object { $_ })
     $same = $details.Count -eq $Source.Count -and @($details | ForEach-Object { $_.Index } | Select-Object -Unique).Count -eq 1
     if ($same) { $setting.ImageIndex = [int]$details[0].Index; $setting.ImageName = '' }
     elseif ($names.Count -gt 0) { $setting.ImageIndex = 0; $setting.ImageName = $names[0] }

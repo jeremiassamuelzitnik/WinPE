@@ -578,7 +578,8 @@ Describe 'Image folders' {
         . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
         Mock Write-InstallLog { }
         Mock Write-Host { }
-        function New-Image($Name) { New-Object psobject -Property @{ Name = $Name; Location = "x\$Name"; Size = [long]0 } }
+        function New-Image($Name, $Place = 'x') { New-Object psobject -Property @{ Name = $Name; Location = "$Place\$Name"; Size = [long]0; Listed = $true } }
+        function Select-Test($File) { Select-ImageFile -File @(Select-FolderImage -File $File -Origin 'o') -Origin 'o' }
     }
     It 'web folder: <Url> -> <Expected>' -TestCases @(
         @{ Url = 'http://s/'; Expected = $true }, @{ Url = 'http://s/img'; Expected = $true }, @{ Url = 'http://s/a.wim'; Expected = $false }, @{ Url = 'http://s/get?id=1'; Expected = $false }) {
@@ -602,7 +603,7 @@ Describe 'Image folders' {
     }
     It 'unattended: selects the only one that matches the filter' {
         $DiskMode = 'Format'; $ImageFilter = 'win11*'
-        (Select-ImageFile -File (New-Image 'win10.wim'), (New-Image 'win11.wim') -Origin 'o').Name | Should -Be 'win11.wim'
+        (Select-Test (New-Image 'win10.wim'), (New-Image 'win11.wim')).Name | Should -Be 'win11.wim'
     }
     It 'unattended with several: 10010' {
         $DiskMode = 'Format'; $script:ExitCode = 0
@@ -611,7 +612,7 @@ Describe 'Image folders' {
     }
     It 'never offers boot.wim' {
         $DiskMode = 'Format'
-        (Select-ImageFile -File (New-Image 'boot.wim'), (New-Image 'install.wim') -Origin 'o').Name | Should -Be 'install.wim'
+        (Select-Test (New-Image 'boot.wim'), (New-Image 'install.wim')).Name | Should -Be 'install.wim'
     }
     It 'a fallback source must have the image already selected' {
         $DiskMode = 'Menu'; $script:ExitCode = 0
@@ -646,7 +647,153 @@ Describe 'Image folders' {
     It 'menu: returns the selected one' {
         $DiskMode = 'Menu'
         Mock Read-Choice { '2' }
-        (Select-ImageFile -File (New-Image 'b.wim'), (New-Image 'a.wim') -Origin 'o').Name | Should -Be 'b.wim'
+        (Select-Test (New-Image 'b.wim'), (New-Image 'a.wim')).Name | Should -Be 'b.wim'
+    }
+
+    Context 'Several places for the same source' {
+        BeforeEach {
+            $media = New-Object psobject -Property @{ Letter = @('E') }
+            $ImageSourceOrder = @('Media', 'Url', 'Smb'); $ImagePath = ''; $ImageUrl = ''; $ImageSmbPath = ''; $ImageFilter = '*'; $DiskMode = 'Menu'; $script:ExitCode = 0
+            $script:Shown = ''; $script:Answer = '1'; $script:Questions = 0
+            function Get-Failure([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+            Mock Write-Host { $script:Shown += "$Object`n" }
+            Mock Read-Choice { $script:Questions++; $script:Answer }
+            Mock Connect-InstallNetwork { }
+            Mock Connect-ImageShare { }
+            Mock Test-SmbDenied { $false }
+            Mock Get-ImageDetail { New-Object psobject -Property @{ Index = 1; Name = 'W'; ExpandedSize = 15GB; EditionId = '' } }
+            Mock Assert-ImageHash { }
+            Mock Get-Item { New-Object psobject -Property @{ Length = 5GB } }
+            Mock Test-UrlImage { if ($Url -like '*bad*') { Stop-Install -Code 10008 -Message 'no answer' }; 4GB }
+            Mock Get-UrlFolderImage { foreach ($name in 'boot.wim', 'win10.wim', 'win11.wim') { New-Object psobject -Property @{ Name = $name; Location = "https://s/img/$name"; Size = [long]0; Listed = $true } } }
+            Mock Test-Path { $PathType -eq $(if ($LiteralPath -match '\.(wim|esd)$') { 'Leaf' } else { 'Container' }) }
+            Mock Get-DirectoryImage { New-Image 'a.wim' $Path; New-Image 'b.wim' $Path }
+        }
+        It 'each source accepts text, a list, and empty values: <Case>' -TestCases @(
+            @{ Case = 'text'; Value = 'https://s/a.wim'; Expected = 'https://s/a.wim' }, @{ Case = 'list'; Value = @('https://s/a.wim', '', 'https://s/b.wim', 'https://s/a.wim'); Expected = 'https://s/a.wim,https://s/b.wim' }
+            @{ Case = 'empty text'; Value = ''; Expected = '' }, @{ Case = 'empty list'; Value = @(); Expected = '' }) {
+            param($Case, $Value, $Expected)
+            $file = Join-Path $TestDrive 'list.json'
+            [IO.File]::WriteAllText($file, (ConvertTo-Json @{ ImageUrl = $Value }))
+            $read = Import-InstallConfig -Path $file -AllowedName 'ImageUrl'
+            Set-Variable -Name ImageUrl -Value $read['ImageUrl']
+            @(Get-ImagePlace -Type Url) -join ',' | Should -Be $Expected
+            @(Get-ActiveSource).Count | Should -Be $(if ($Expected) { 1 } else { 0 })
+        }
+        It 'a value of the list that is not valid is detected' {
+            { & (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1') -ImageUrl 'https://s/a.wim', 'ftp://s/b.wim' } | Should -Throw
+        }
+        It 'web: the files and the folders of the list go in one menu, with their address' {
+            $ImageUrl = 'https://one/a.wim', 'https://s/img/'; $script:Answer = '3'
+            $source = @(Resolve-ImageSource -Media $media)[0]
+            "$($source.Name) $($source.Location) $($source.Size)" | Should -Be "win11.wim https://s/img/win11.wim $(4GB)"
+            $script:Questions | Should -Be 1
+            $script:Shown | Should -Match 'https://one/a.wim'
+            $script:Shown | Should -Match 'ImageUrl \(2 places\)'
+            $script:Shown | Should -Not -Match 'boot.wim'
+        }
+        It 'share: same, with / or \' {
+            $ImageSmbPath = '//s/r/one.wim', '\\s\r\folder'; $script:Answer = '3'
+            @(Resolve-ImageSource -Media $media)[0].Location | Should -Be '\\s\r\folder\b.wim'
+        }
+        It 'media: same, and the network is not needed' {
+            $ImagePath = '/one.wim', '/images'; $script:Answer = '2'; $ImageUrl = 'https://s/a.wim'
+            @(Resolve-ImageSource -Media $media)[0].Location | Should -Be 'E:\images\a.wim'
+            Assert-MockCalled Connect-InstallNetwork -Times 0 -Exactly -Scope It
+        }
+        It 'media: what does not exist is not offered, and with only one image there is no question' {
+            $ImagePath = '/missing.wim', '/one.wim'
+            Mock Test-Path { $LiteralPath -like '*one.wim' -and $PathType -eq 'Leaf' }
+            @(Resolve-ImageSource -Media $media)[0].Name | Should -Be 'one.wim'
+            $script:Questions | Should -Be 0
+        }
+        It 'the same file, by itself and in a folder, appears once' {
+            $ImageUrl = 'https://s/img/win11.wim', 'https://s/img/'
+            [void](Resolve-ImageSource -Media $media)
+            ([regex]::Matches($script:Shown, 'win11\.wim  ?\(|\. win11\.wim')).Count | Should -Be 1
+        }
+        It '0 goes to the next source' {
+            $ImageUrl = 'https://s/a.wim', 'https://s/b.wim'; $ImageSmbPath = '//s/r/c.wim'; $script:Answer = '0'
+            (@(Resolve-ImageSource -Media $media) | ForEach-Object { $_.Name }) -join ',' | Should -Be 'c.wim'
+        }
+        It 'a place that cannot be checked does not stop the others, but the one left is not chosen by itself' {
+            $ImageUrl = 'https://bad/a.wim', 'https://s/b.wim'
+            @(Resolve-ImageSource -Media $media)[0].Name | Should -Be 'b.wim'
+            $script:Questions | Should -Be 1
+            $ImageUrl = 'https://bad/a.wim', 'https://bad/b.wim'
+            Get-Failure { Resolve-ImageSource -Media $media } | Should -Be 10008
+        }
+        It 'without questions: <Case> -> <Expected>' -TestCases @(
+            @{ Case = 'several images'; Url = @('https://s/a.wim', 'https://s/b.wim'); Filter = '*'; Expected = 10010 }
+            @{ Case = 'one of them does not answer'; Url = @('https://bad/a.wim', 'https://s/b.wim'); Filter = '*'; Expected = 10008 }
+            @{ Case = 'a folder, and only one matches ImageFilter'; Url = @('https://s/img/'); Filter = 'win11*'; Expected = 'no error' }) {
+            param($Case, $Url, $Filter, $Expected)
+            $DiskMode = 'Format'; $ImageUrl = $Url; $ImageFilter = $Filter
+            Get-Failure { Resolve-ImageSource -Media $media } | Should -Be $Expected
+            $script:Questions | Should -Be 0
+        }
+        It 'after choosing among several, only an image with the same name is a fallback; it is not asked again' {
+            $ImageUrl = 'https://s/img/'; $ImageSmbPath = '//s/r/other.wim'; $script:Answer = '2'
+            (@(Resolve-ImageSource -Media $media) | ForEach-Object { $_.Type }) -join ',' | Should -Be 'Url'
+            $ImageSmbPath = '//s/r/other.wim', '//s/r/win11.wim'
+            (@(Resolve-ImageSource -Media $media) | ForEach-Object { $_.Name }) -join ',' | Should -Be 'win11.wim,win11.wim'
+            $script:Questions | Should -Be 2
+        }
+        It 'http:// in any place of the list is refused' {
+            $RequireSecureConnection = $true; $ImageSignaturePath = ''; $ImageUrl = 'https://s/a.wim', 'http://s/b.wim'
+            Get-Failure { Assert-SecureSetting -Source 'Url' } | Should -Be 10002
+        }
+    }
+}
+
+Describe 'The edition is asked only once' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        if (-not (Get-Command -Name Get-WindowsImage -ErrorAction SilentlyContinue)) { function global:Get-WindowsImage { param($ImagePath, $Index) } }
+        Mock Write-InstallLog { }
+        Mock Write-Host { }
+    }
+    BeforeEach {
+        # What happened with Windows 10 LTSC 2021: the list inside the image and Windows give different names to the same edition.
+        $script:FromWindows = @(@{ I = 1; N = 'Windows 10 Enterprise LTSC'; E = 'EnterpriseS' }, @{ I = 2; N = 'Windows 10 IoT Enterprise LTSC'; E = 'IoTEnterpriseS' }) | ForEach-Object {
+            New-Object psobject -Property @{ ImageIndex = $_.I; ImageName = $_.N; EditionId = $_.E; InstallationType = 'Client'; Architecture = 9; Version = '10'; ImageSize = 15GB } }
+        $script:FromWeb = @(@{ I = 1; N = 'Windows 10 Enterprise LTSC' }, @{ I = 2; N = 'Windows 10 IoT Enterprise LTSC' }) | ForEach-Object {
+            New-Object psobject -Property @{ ImageIndex = $_.I; ImageName = "$($_.N) 2021"; OtherName = $_.N } }
+        $ImageIndex = 0; $ImageName = ''; $DiskMode = 'Menu'; $script:ChosenName = ''; $script:ExitCode = 0; $script:Questions = 0
+        Mock Get-WindowsImage { if ($Index) { $script:FromWindows[$Index - 1] } else { $script:FromWindows } }
+        Mock Test-WimHeader { $true }
+        Mock Read-Choice { $script:Questions++; '2' }
+    }
+    It 'the one chosen in the web list is used after the download, although its name is different' {
+        Mock Save-UrlImage { }
+        Mock Assert-ImageHash { }
+        $source = New-Object psobject -Property @{ Type = 'Url'; Name = 'a.wim'; Location = 'https://s/a.wim'; Verified = $false; Trust = $null; Detail = (New-Object psobject -Property @{ Index = 2; Name = 'Windows 10 IoT Enterprise LTSC 2021'; EditionId = 'IoTEnterpriseS' }) }
+        $image = Get-SourceImage -Source $source -Directory $TestDrive
+        "$($image.Detail.Index) $($image.Detail.Name)" | Should -Be '2 Windows 10 IoT Enterprise LTSC'
+        $script:Questions | Should -Be 0
+    }
+    It 'without a previous choice it asks, once' {
+        (Get-ImageDetail -Path 'x').Index | Should -Be 2
+        (Get-ImageDetail -Path 'x').Index | Should -Be 2
+        $script:Questions | Should -Be 1
+    }
+    It 'the choice is also valid for another source, in both directions' {
+        Select-ImageIndex -Image $script:FromWeb | Should -Be 2
+        Select-ImageIndex -Image $script:FromWindows | Should -Be 2
+        $script:ChosenName = 'Windows 10 IoT Enterprise LTSC'
+        Select-ImageIndex -Image $script:FromWeb | Should -Be 2
+        $script:Questions | Should -Be 1
+    }
+    It 'ImageName accepts any of the two names; if it matches none, the message lists the editions' {
+        foreach ($ImageName in 'Windows 10 IoT Enterprise LTSC', 'Windows 10 IoT Enterprise LTSC 2021') { Select-ImageIndex -Image $script:FromWeb | Should -Be 2 }
+        $ImageName = 'Windows 11 Pro'
+        { Select-ImageIndex -Image $script:FromWindows } | Should -Throw '1 = Windows 10 Enterprise LTSC; 2 = Windows 10 IoT Enterprise LTSC'
+    }
+    It 'if the downloaded file is not the one that was listed, it stops: <Case>' -TestCases @(@{ Case = 'other edition'; Index = 2; Edition = 'Professional' }, @{ Case = 'no such index'; Index = 7; Edition = '' }) {
+        param($Case, $Index, $Edition)
+        { Get-ImageDetail -Path 'x' -Chosen (New-Object psobject -Property @{ Index = $Index; EditionId = $Edition }) } | Should -Throw 'not the same file'
+        $script:ExitCode | Should -Be 10010
     }
 }
 
@@ -1856,9 +2003,11 @@ Describe 'Internxt' {
             $read = Get-InternxtShare -Url $share
             "$($read.Id) $($read.Code)" | Should -Be '11111111-2222-3333-4444-555555555555 SecretCode'
         }
-        It 'a folder is refused, and the code is never shown' {
-            Get-FailureCode { Get-InternxtShare -Url ($share -replace '/file/', '/folder/') } | Should -Be 10002
+        It 'an incomplete link is refused, and the code is never shown' {
+            Get-FailureCode { Get-InternxtShare -Url 'https://share.internxt.com/sh/file/short/SecretCode' } | Should -Be 10002
             $script:Reason | Should -Not -Match 'SecretCode'
+            Get-SafeUrl -Url $share | Should -Be 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/***'
+            Get-SafeUrl -Url (($share -replace '/file/', '/folder/') + '#win%2011.wim') | Should -Be 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/***/win 11.wim'
         }
         It 'a link that Internxt refuses is code 10008' {
             Mock Invoke-InternxtApi { New-Answer $null 404 }
@@ -1869,6 +2018,53 @@ Describe 'Internxt' {
             Mock Invoke-InternxtApi { New-Answer ("{`"links`":[{`"urls`":[`"https://storage/x`"],`"encryptionKey`":`"$key`",`"index`":`"$index`"}]}" | ConvertFrom-Json) } -ParameterFilter { $Path -like '*/download-links' }
             $link = Get-InternxtLink -Url $share
             "$($link.Name) $($link.Size) $($link.Url)" | Should -Be 'install.wim 48 https://storage/x'
+        }
+    }
+
+    Context 'Links to folders' {
+        BeforeEach {
+            $folder = $share -replace '/file/', '/folder/'
+            $script:Requests = @(); $script:Count = 0; $DiskMode = 'Menu'; $ImageFilter = '*'
+            Mock Test-UrlImage { 48 }
+            Mock Invoke-InternxtApi {
+                $script:Requests += "$Path $Body"
+                if ($Path -like '*/meta*') { return New-Answer ('{"itemType":"folder","item":{"uuid":"root","plainName":"Images"}}' | ConvertFrom-Json) }
+                if ($Path -like '*/download-links') { return New-Answer ("{`"links`":[{`"urls`":[`"https://storage/x`"],`"encryptionKey`":`"$key`",`"index`":`"$index`"}]}" | ConvertFrom-Json) }
+                $page = [int][regex]::Match($Path, 'page=(\d+)').Groups[1].Value
+                $names = @(1..30 | ForEach-Object { "note$_.txt" }) + 'win 10.wim', 'win11.esd', 'win11.wim.sig.json', 'boot.wim'
+                $items = @($names | Select-Object -Skip (30 * $page) -First 30 | ForEach-Object { @{ uuid = "id-$_"; plainName = [IO.Path]::GetFileNameWithoutExtension($_); type = [IO.Path]::GetExtension($_).TrimStart('.'); size = '48' } })
+                New-Answer (ConvertTo-Json -Depth 4 @{ token = 'pass'; items = $items } | ConvertFrom-Json)
+            }
+        }
+        It 'lists its images, also those after the first page' {
+            $found = @(Resolve-InternxtImage -Url $folder)
+            ($found | ForEach-Object { $_.Name }) -join ',' | Should -Be 'win 10.wim,win11.esd'
+            $found[0].Location | Should -Be "$folder#win%2010.wim"
+            ($script:Requests | Where-Object { $_ -like '*/items/*' }).Count | Should -Be 2
+            $script:Requests -join ' ' | Should -Not -Match 'download-links|SecretCode'
+        }
+        It 'asks which one to use, and checks that one' {
+            $ImageSourceOrder = @('Url'); $ImageUrl = $folder
+            Mock Read-Choice { '2' }
+            $selected = Select-SourceImage -Type Url
+            "$($selected.Name) $($selected.Location) $($selected.Size)" | Should -Be "win11.esd $folder#win11.esd 48"
+            Assert-MockCalled Test-UrlImage -Times 1 -Exactly -Scope It
+        }
+        It 'the address of one image needs its identifier and the token of the list' {
+            $link = Get-InternxtLink -Url "$folder#win%2010.wim"
+            "$($link.Name) $($link.Size) $($link.Url)" | Should -Be 'win 10.wim 48 https://storage/x'
+            $script:Requests[-1] | Should -Match '"id-win 10.wim"'
+            $script:Requests[-1] | Should -Match '"token":"pass"'
+        }
+        It 'an image that is not there, or an empty folder, is code 10008' {
+            Get-FailureCode { Get-InternxtLink -Url "$folder#other.wim" } | Should -Be 10008
+            $ImageFilter = 'server*'
+            Get-FailureCode { Resolve-InternxtImage -Url $folder } | Should -Be 10008
+        }
+        It 'a list that mixes Internxt and an own server still uses certs' {
+            $ImageSourceOrder = @('Url'); $ImageSignaturePath = ''; $ImageSmbPath = ''
+            $ImageUrl = $folder, $share; Test-InternxtOnly | Should -Be $true
+            $ImageUrl = $folder, 'https://server.local/images/'; Test-InternxtOnly | Should -Be $false
         }
     }
 

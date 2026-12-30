@@ -1,4 +1,4 @@
-Win-Install 2.0.0 - Windows 10/11 installation from WinPE
+Win-Install 2.1.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -12,6 +12,15 @@ Media\     Copy the "scripts" folder to the root of the installation media
            Start-WinReinstall.ps1 - runs in the Windows to be replaced
            FirstBoot.ps1          - runs once in the new Windows (optional)
 Tests\     Automated tests (Pester 4.10.1)
+
+New in 2.1.0
+- ImagePath, ImageUrl, and ImageSmbPath accept one place or a list, and each
+  place can be a file or a folder. If a source has several images, the script
+  asks which one to use.
+- Internxt: links to folders also work, and not only links to files.
+- Start-WinReinstall.ps1 asks for the edition only once. In 2.0.0 it asked again
+  after the download if the image and Windows gave it different names, as with
+  "Windows 10 Enterprise LTSC 2021" and "Windows 10 Enterprise LTSC".
 
 Quick path
 1. Build WinPE with Builder\New-CustomWinPE.ps1.
@@ -27,8 +36,11 @@ Quick path
 
 What it does
 - Installs from a menu or unattended, with the image on the media, on an HTTPS
-  server, on an SMB share, or in Internxt (share link of the file). Checks the
-  signature or the hash of the image.
+  server, on an SMB share, or in Internxt (share link of a file or a folder).
+  Checks the signature or the hash of the image.
+- Several images: "ImageUrl": ["https://server/win10.wim", "https://server/images/"]
+  With "DiskMode": "Format" or "WindowsOld" nothing is asked: there must be only
+  one image, or only one that matches ImageFilter.
 - Computer name: the menu shows the serial number and suggests a name.
   In unattended mode, use ComputerName, for example "PC-%SERIAL%".
 - Domain join: the technician types the account, and it is checked with a
@@ -42,8 +54,9 @@ What it does
   Put WinPE-Custom.iso next to the scripts, or extracted in a subfolder: it is
   mounted automatically. If it is not found, the script asks for its path.
   Image: a .wim or .esd next to that script is used first, and nothing is
-  downloaded. Otherwise, the image of Win-Install.json is downloaded before the
-  restart. To download it in WinPE instead: "DownloadImageIn": "WinPE".
+  downloaded. Otherwise, the image chosen among those of Win-Install.json is
+  downloaded before the restart. To download it in WinPE instead:
+  "DownloadImageIn": "WinPE".
   The copy of WinPE that it prepares runs only the scripts and the settings of
   that folder, even if a USB drive or another disk also has a "scripts" folder.
   With "DiskMode": "Format" or "WindowsOld", it does not ask about the disk, and
@@ -56,7 +69,8 @@ What it does
   asks for the index, without checking it.
 
 The automated tests pass, but no complete installation has been validated yet
-on real computers or with a real domain. Complete the tests in the guide before
+on real computers or with a real domain, and the links to Internxt folders have
+not been tested with the real service. Complete the tests in the guide before
 production use.
 
 Never copy the private signing key, or the private key of a server certificate,

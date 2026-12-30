@@ -9,14 +9,16 @@
        If the script is on an internal disk that is not the boot disk, it copies itself to RAM (with its JSON and unattend.xml)
        and runs from there, so that disk can be used as the target (RelocateScript).
     2. Looks for the image in the order set in ImageSourceOrder (by default: installation media, URL with curl, and SMB).
+       Each source accepts one place or a list, and each place can be a file or a folder. If a source has several images, it asks which one to use.
        The network (wired or Wi-Fi) is set up only if a network source is needed. The image is checked before touching the disk.
     3. Prepares the disk: full format, move to Windows.old, or a menu for manual partitioning.
     4. If the image is remote, downloads it to the prepared Windows partition, never to the media.
     5. Verifies the hash, applies the image, and configures UEFI boot and the recovery partition.
 
-    INTERNXT: ImageUrl can be the share link of a file in Internxt (https://.../sh/file/<id>/<code>). It is detected by its address, and the image
-    is downloaded through the Internxt API and decrypted on the prepared Windows partition. Before touching the disk, the link and the key are checked.
-    Links to folders, or protected with a password, are not supported. Its certificate is public: the certs folder is not used with Internxt.
+    INTERNXT: ImageUrl can be the share link of a file (https://.../sh/file/<id>/<code>) or of a folder (https://.../sh/folder/<id>/<code>) in Internxt.
+    It is detected by its address, and the image is downloaded through the Internxt API and decrypted on the prepared Windows partition. Before touching
+    the disk, the link and the key are checked. To use one image of a folder without asking, add # and its name to the link: .../sh/folder/<id>/<code>#install.wim
+    Links protected with a password are not supported. Its certificate is public: the certs folder is not used with Internxt.
 
     IMAGE SIGNATURE: if there are public keys (*.pub.json) next to this script, the image must have a valid signature
     (install.wim.sig.json, next to the image or in ImageSignaturePath) or match ImageHash. See SignatureMode.
@@ -49,7 +51,7 @@
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 2.0.0 (2026-12-30)
+    Version     : 2.1.0 (2026-12-30)
     Author      : <fill in>
 
     Exit codes:
@@ -97,6 +99,10 @@
     Shows the menu and installs an image shared with Internxt.
 
 .EXAMPLE
+    .\Win-Install.ps1 -ImageSourceOrder Url -ImageUrl 'https://server/win10.wim', 'https://server/images/', 'https://drive.internxt.com/sh/folder/<id>/<code>'
+    Lists the images of the three places together, and asks which one to use.
+
+.EXAMPLE
     .\Win-Install.ps1 -WhatIf
     In WinPE: runs every check and shows the plan, without making changes.
 #>
@@ -111,16 +117,19 @@ param(
     [ValidateSet('Media', 'Url', 'Smb')]
     [string[]]$ImageSourceOrder = @('Media', 'Url', 'Smb'),
 
+    # ImagePath, ImageUrl, and ImageSmbPath accept one place or a list. Each place can be a .wim/.esd file or a folder: subfolders are not searched.
+    # If a source has several images, in one place or in several, it asks which one to use. Without questions (Format, WindowsOld), it is an error.
     # Empty = do not use that source.
-    # Path on the installation media, without a drive letter. A .wim/.esd file, or a folder (its images are listed).
+    # Path on the installation media, without a drive letter.
     [ValidatePattern('^$|^[^:*?"<>|]+$')]
-    [string]$ImagePath = '\sources\install.wim',
+    [string[]]$ImagePath = @('\sources\install.wim'),
 
     # http(s) URL of a file or a folder (ending in /, with directory listing enabled on the server).
     # http:// is accepted only if RequireSecureConnection is $false.
-    # It can also be the share link of a file in Internxt: https://.../sh/file/<id>/<code>. Anyone with the link can read the file.
+    # It can also be the share link of a file or a folder in Internxt: https://.../sh/file/<id>/<code> or https://.../sh/folder/<id>/<code>.
+    # Anyone with the link can read what is shared.
     [ValidatePattern('^$|^https?://\S+$')]
-    [string]$ImageUrl = '',
+    [string[]]$ImageUrl = @(),
 
     # Domains whose /sh/ links are treated as Internxt links, with their subdomains.
     [ValidatePattern('^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$')]
@@ -132,7 +141,7 @@ param(
 
     # \\server\share\folder\image.wim, or just the folder.
     [ValidatePattern('^$|^[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/].*)?$')]
-    [string]$ImageSmbPath = '',
+    [string[]]$ImageSmbPath = @(),
 
     # File name filter used when a folder is specified, for example 'win11*.wim'.
     [ValidateNotNullOrEmpty()]
@@ -162,6 +171,7 @@ param(
     [string]$PublicKeyFilter = '*.pub.json',
 
     # Edition: by index or by name (wildcards allowed, for example 'Windows 11 Pro'). 0 and empty = the only one, or ask.
+    # The name is the one that Get-WindowsImage shows.
     [ValidateRange(0, 99)]
     [int]$ImageIndex = 0,
     [string]$ImageName = '',
@@ -356,7 +366,7 @@ $script:CertificateFile = ''     # Certificates of ServerCertificatePath, in the
 $script:SmbShare = @()           # Connected shares
 $script:NetworkApi = $null
 $script:TrustedKey = @()          # Public keys found next to the script
-$script:ChosenName = ''          # Edition chosen in the menu, to avoid asking twice
+$script:ChosenName = ''          # Names of the edition chosen in the menu, to avoid asking again with another source
 $script:OldState = $null          # Move to Windows.old in progress, so it can be undone
 $script:Prepared = $null          # Prepared reinstallation in use
 $script:Preparing = $false        # $true only in Start-WinReinstall.ps1, which runs in Windows and not in WinPE
@@ -1316,7 +1326,7 @@ function Read-ImageSignature {
 function Test-InternxtOnly {
     # $true if the only server is Internxt. Then the certificates of the own servers are not needed.
     $active = @(Get-ActiveSource)
-    if ($active -notcontains 'Url' -or -not (Test-InternxtUrl -Url $ImageUrl)) { return $false }
+    if ($active -notcontains 'Url' -or @(Get-ImagePlace -Type Url | Where-Object { -not (Test-InternxtUrl -Url $_) }).Count -gt 0) { return $false }
     if ($active -contains 'Smb' -and $SmbTransport -eq 'Quic') { return $false }
     -not ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^https://')
 }
@@ -1416,7 +1426,7 @@ function Assert-SecureSetting {
         return
     }
     $plain = @()
-    if ($Source -contains 'Url' -and $ImageUrl -match '^http://') { $plain += 'ImageUrl' }
+    if ($Source -contains 'Url' -and @(Get-ImagePlace -Type Url | Where-Object { $_ -match '^http://' }).Count -gt 0) { $plain += 'ImageUrl' }
     if ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^http://') { $plain += 'ImageSignaturePath' }
     if ($plain.Count -gt 0) { Stop-Install -Code 10002 -Message "$($plain -join ' and ') uses http://, which is not secure. Use https://, or set RequireSecureConnection to false." }
 }
@@ -1493,6 +1503,16 @@ function Assert-ImageHash {
     Stop-Install -Code 10009 -Message "The image hash does not match. Actual: $detail"
 }
 
+function Test-EditionName {
+    # $true if one of the names of the edition matches one of the wanted ones. An image has two names for each edition, NAME and DISPLAYNAME, and they
+    # can be different: "Windows 10 Enterprise LTSC 2021" and "Windows 10 Enterprise LTSC". Windows shows only one of them (ImageName). OtherName, with
+    # both, exists only if the list was read from the web (Start-WinReinstall.ps1).
+    param([psobject]$Edition, [string[]]$Name)
+    $names = @($Edition.ImageName) + @(Get-JsonValue -Object $Edition -Name 'OtherName')
+    foreach ($item in $Name) { if ($item -and @($names -like $item).Count -gt 0) { return $true } }
+    $false
+}
+
 function Select-ImageIndex {
     # Selects the edition by index, by name, the only one available, or by asking.
     param([object[]]$Image)
@@ -1502,20 +1522,24 @@ function Select-ImageIndex {
         return $ImageIndex
     }
     if ($ImageName) {
-        $found = @($Image | Where-Object { $_.ImageName -like $ImageName })
-        if ($found.Count -ne 1) { Stop-Install -Code 10010 -Message "'$ImageName' matches $($found.Count) editions; it must match exactly one." }
+        $found = @($Image | Where-Object { Test-EditionName -Edition $_ -Name $ImageName })
+        if ($found.Count -ne 1) {
+            $list = @($Image | ForEach-Object { '{0} = {1}' -f $_.ImageIndex, $_.ImageName }) -join '; '
+            Stop-Install -Code 10010 -Message "'$ImageName' matches $($found.Count) editions; it must match exactly one. The image has: $list"
+        }
         return [int]$found[0].ImageIndex
     }
     if ($Image.Count -eq 1) { return [int]$Image[0].ImageIndex }
     if ($script:ChosenName) {
-        $found = @($Image | Where-Object { $_.ImageName -eq $script:ChosenName })
+        $found = @($Image | Where-Object { Test-EditionName -Edition $_ -Name @($script:ChosenName | ForEach-Object { [Management.Automation.WildcardPattern]::Escape($_) }) })
         if ($found.Count -eq 1) { return [int]$found[0].ImageIndex }
     }
     if ($DiskMode -ne 'Menu') { Stop-Install -Code 10010 -Message "The image has $($Image.Count) editions. Specify ImageIndex or ImageName." }
     Write-Host "`n  EDITION TO INSTALL" -ForegroundColor Cyan
     foreach ($item in $Image) { Write-Host ('  {0,3}. {1}' -f $item.ImageIndex, $item.ImageName) }
     $chosen = [int](Read-Choice -Prompt '  Number' -Valid @($Image | ForEach-Object { [string]$_.ImageIndex }))
-    $script:ChosenName = [string]($Image | Where-Object { [int]$_.ImageIndex -eq $chosen }).ImageName
+    $edition = $Image | Where-Object { [int]$_.ImageIndex -eq $chosen }
+    $script:ChosenName = @(@($edition.ImageName) + @(Get-JsonValue -Object $edition -Name 'OtherName') | Where-Object { $_ } | Select-Object -Unique)
     $chosen
 }
 
@@ -1535,23 +1559,37 @@ function Invoke-ImageRead {
 
 function Get-ImageDetail {
     # Selected index and expanded size. Rejects images that are not x64 Windows.
-    param([string]$Path)
+    # Chosen: edition already chosen in the list of this same image, before it was downloaded or copied. It is not asked again.
+    param([string]$Path, [psobject]$Chosen)
     # Only the reads are repeated. A file that is not a WIM fails at once, and the edition is asked only once.
     if (-not (Invoke-ImageRead -Path $Path -Read { Test-WimHeader -Path $Path })) { Stop-Install -Code 10010 -Message "Not a valid WIM or ESD: $Path" }
     $images = @(Invoke-ImageRead -Path $Path -Read { Get-WindowsImage -ImagePath $Path })
-    $index = Select-ImageIndex -Image $images
+    $index = 0
+    if ($Chosen) {
+        # The index identifies it, and not the name: the web list and Windows can give different names to the same edition.
+        if (@($images | Where-Object { [int]$_.ImageIndex -eq [int]$Chosen.Index }).Count -eq 1) { $index = [int]$Chosen.Index }
+        else { Stop-Install -Code 10010 -Message "The image does not have index $($Chosen.Index), which was chosen in its list. It is not the same file: it may have been replaced on the server" }
+    } else { $index = Select-ImageIndex -Image $images }
     $detail = Invoke-ImageRead -Path $Path -Read { Get-WindowsImage -ImagePath $Path -Index $index }
     if ([string]$detail.InstallationType -eq 'WindowsPE') { Stop-Install -Code 10010 -Message "Index $index is a WinPE image, not a Windows edition." }
     if ([string]$detail.Architecture -notmatch '^(9|x64|amd64)$') { Stop-Install -Code 10010 -Message "Index $index is not 64-bit (x64)." }
     $edition = if ($detail.PSObject.Properties['EditionId']) { [string]$detail.EditionId } else { '' }
+    if ($Chosen -and $edition -and $Chosen.EditionId -and $edition -ne $Chosen.EditionId) {
+        Stop-Install -Code 10010 -Message "Index $index is $edition, and $($Chosen.EditionId) was chosen. It is not the same file: it may have been replaced on the server"
+    }
     New-Object psobject -Property @{ Index = $index; Name = [string]$detail.ImageName; Version = [string]$detail.Version; ExpandedSize = [long]$detail.ImageSize; EditionId = $edition }
 }
 
 function Get-SafeUrl {
     # URL for the log, without credentials or query parameters (they may carry tokens), or the code of an Internxt link.
+    # A path of the media or of a share is returned as it is. With an image of an Internxt folder, its name goes at the end.
     param([string]$Url)
+    if ($Url -notmatch '^https?://') { return $Url }
     $safe = ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
-    if (Test-InternxtUrl -Url $Url) { $safe = $safe -replace '(/sh/(file|folder)/[^/]+)/.*$', '$1/***' }
+    if (Test-InternxtUrl -Url $Url) {
+        $safe = $safe -replace '(/sh/(file|folder)/[^/]+)/.*$', '$1/***'
+        if ($Url -match '/sh/folder/[^#]*#(.+)$') { $safe += '/' + [Uri]::UnescapeDataString($Matches[1]) }
+    }
     $safe
 }
 
@@ -1766,7 +1804,7 @@ function Get-UrlFolderImage {
             $name = [Uri]::UnescapeDataString($link.Segments[-1]) -replace '[\x00-\x1F\x7F]', ''
             if ($name -notmatch '\.(wim|esd)$' -or $seen.ContainsKey($link.AbsoluteUri)) { continue }
             $seen[$link.AbsoluteUri] = $true
-            New-Object psobject -Property @{ Name = $name; Location = $link.AbsoluteUri; Size = [long]0 }
+            New-Object psobject -Property @{ Name = $name; Location = $link.AbsoluteUri; Size = [long]0; Listed = $true }
         }
     } finally { Remove-Item -LiteralPath $page, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
 }
@@ -1775,57 +1813,61 @@ function Get-DirectoryImage {
     # .wim and .esd files in a local or network folder (subfolders are not searched).
     param([string]$Path)
     foreach ($file in @(Get-ChildItem -LiteralPath $Path -File -ErrorAction Stop | Where-Object { $_.Extension -match '^\.(wim|esd)$' })) {
-        New-Object psobject -Property @{ Name = $file.Name; Location = $file.FullName; Size = [long]$file.Length }
+        New-Object psobject -Property @{ Name = $file.Name; Location = $file.FullName; Size = [long]$file.Length; Listed = $true }
     }
 }
 
-function Select-ImageFile {
-    # Selects a file from a folder. Preferred: name already selected in a higher-priority source; only that one is a valid fallback.
-    param([AllowEmptyCollection()] [object[]]$File, [string]$Origin, [string]$Preferred = '')
+function Select-FolderImage {
+    # Images of a folder that can be installed, by name. Stops if there are none.
+    param([AllowEmptyCollection()] [object[]]$File, [string]$Origin)
     # boot.wim and winre.wim are WinPE images, not Windows editions.
     $found = @($File | Where-Object { $_ -and $_.Name -like $ImageFilter -and @('boot.wim', 'winre.wim') -notcontains $_.Name } | Sort-Object -Property Name, Location)
     if ($found.Count -eq 0) { Stop-Install -Code 10008 -Message "there are no .wim or .esd files matching '$ImageFilter' in $Origin" }
+    $found
+}
+
+function Select-ImageFile {
+    # Selects one of the images found. Preferred: name already selected in a higher-priority source; only that one is a valid fallback.
+    # ShowPlace: they come from several places, so the menu shows where each one is. AlwaysAsk: also with only one, because others could not be checked.
+    param([object[]]$File, [string]$Origin, [string]$Preferred = '', [switch]$ShowPlace, [switch]$AlwaysAsk)
     if ($Preferred) {
-        $same = @($found | Where-Object { $_.Name -eq $Preferred })
+        $same = @($File | Where-Object { $_.Name -eq $Preferred })
         if ($same.Count -eq 0) { Stop-Install -Code 10008 -Message "$Preferred is not in $Origin" }
         return $same[0]
     }
-    if ($found.Count -eq 1) { return $found[0] }
+    if ($File.Count -eq 1 -and -not $AlwaysAsk) { return $File[0] }
     if ($DiskMode -ne 'Menu') {
-        Stop-Install -Code 10010 -Message "there are $($found.Count) images in $Origin ($(@($found | ForEach-Object { $_.Name }) -join ', ')). Specify the file or ImageFilter"
+        if ($File.Count -eq 1) { Stop-Install -Code 10008 -Message "some places of $Origin could not be checked. Without questions, the image cannot depend on which ones answer" }
+        Stop-Install -Code 10010 -Message "there are $($File.Count) images in $Origin ($(@($File | ForEach-Object { $_.Name }) -join ', ')). Specify the file or ImageFilter"
     }
     Write-Host "`n  IMAGES IN $Origin" -ForegroundColor Cyan
-    for ($i = 0; $i -lt $found.Count; $i++) {
-        $size = if ($found[$i].Size) { '  ({0:N1} GB)' -f ($found[$i].Size / 1GB) } else { '' }
-        $label = if (@($found | Where-Object { $_.Name -eq $found[$i].Name }).Count -gt 1) { $found[$i].Location } else { $found[$i].Name }
-        Write-Host ('  {0,3}. {1}{2}' -f ($i + 1), $label, $size)
+    for ($i = 0; $i -lt $File.Count; $i++) {
+        $size = if ($File[$i].Size) { '  ({0:N1} GB)' -f ($File[$i].Size / 1GB) } else { '' }
+        Write-Host ('  {0,3}. {1}{2}' -f ($i + 1), $File[$i].Name, $size)
+        if ($ShowPlace -or @($File | Where-Object { $_.Name -eq $File[$i].Name }).Count -gt 1) { Write-Host "       $(Get-SafeUrl -Url $File[$i].Location)" -ForegroundColor DarkGray }
     }
-    Write-Host '    0. Do not use this source'
-    $answer = [int](Read-Choice -Prompt '  Number' -Valid @(0..$found.Count | ForEach-Object { [string]$_ }))
+    Write-Host '    0. None of these (the next source is used, if there is one)'
+    $answer = [int](Read-Choice -Prompt '  Number' -Valid @(0..$File.Count | ForEach-Object { [string]$_ }))
     if ($answer -eq 0) { Stop-Install -Code 10008 -Message 'skipped by the user' }
-    $found[$answer - 1]
+    $File[$answer - 1]
 }
 
 function Resolve-UrlImage {
-    # Image behind a URL: Name, Location, and Size. ImageCheckTimeoutSec covers all the requests together.
-    param([string]$Url, [string]$Preferred = '')
+    # Images at a web address: Name, Location, and Size. Listed: it comes from the list of a folder, and the file itself has not been checked yet.
+    # ImageCheckTimeoutSec covers all the requests together, except with Internxt.
+    param([string]$Url)
     if (Test-InternxtUrl -Url $Url) { return Resolve-InternxtImage -Url $Url }
     $limit = $ImageCheckTimeoutSec
     $watch = $script:CheckWatch = [Diagnostics.Stopwatch]::StartNew()
     $isFolder = Test-UrlFolder -Url $Url
     if (-not $isFolder -or -not ([Uri]$Url).AbsolutePath.EndsWith('/')) {
         # A path without an extension can also be a direct download link, so it is tried as a file first.
-        try { return New-Object psobject -Property @{ Name = [Uri]::UnescapeDataString(([Uri]$Url).Segments[-1]); Location = $Url; Size = (Test-UrlImage -Url $Url) } }
+        try { return New-Object psobject -Property @{ Name = [Uri]::UnescapeDataString(([Uri]$Url).Segments[-1]); Location = $Url; Size = (Test-UrlImage -Url $Url); Listed = $false } }
         catch { if (-not $isFolder -or @(10021, 10022) -contains $script:ExitCode -or $watch.Elapsed.TotalSeconds -ge $limit - 1) { throw } }
         $script:ExitCode = 0
         $ImageCheckTimeoutSec = [Math]::Max(1, [int][Math]::Floor($limit - $watch.Elapsed.TotalSeconds))
     }
-    $list = @(Get-UrlFolderImage -Url $Url)
-    $watch.Stop()   # Time spent in the menu does not count
-    $selected = Select-ImageFile -File $list -Origin (Get-SafeUrl -Url $Url) -Preferred $Preferred
-    $ImageCheckTimeoutSec = [Math]::Max(1, [int][Math]::Floor($limit - $watch.Elapsed.TotalSeconds))
-    $selected.Size = Test-UrlImage -Url $selected.Location
-    $selected
+    Select-FolderImage -File @(Get-UrlFolderImage -Url $Url) -Origin (Get-SafeUrl -Url $Url)
 }
 
 function Get-NetworkApi {
@@ -2074,32 +2116,74 @@ function Resolve-ImageTrust {
 }
 
 function Resolve-MediaImage {
-    # Image on the installation media: Name, Location, and Size. Nothing if it is not there.
-    param([psobject]$Media, [string]$Preferred = '')
-    $relative = ($ImagePath -replace '/', '\').TrimStart('\')
+    # Images in a path of the installation media: Name, Location, and Size. Nothing if it is not there.
+    param([psobject]$Media, [string]$Path)
+    $relative = ($Path -replace '/', '\').TrimStart('\')
     $candidates = @($Media.Letter | ForEach-Object { "${_}:\$relative" })
     $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
-    if ($file) { return New-Object psobject -Property @{ Name = $file.Substring($file.LastIndexOf('\') + 1); Location = $file; Size = [long](Get-Item -LiteralPath $file).Length } }
+    if ($file) { return New-Object psobject -Property @{ Name = $file.Substring($file.LastIndexOf('\') + 1); Location = $file; Size = [long](Get-Item -LiteralPath $file).Length; Listed = $false } }
     $folders = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
-    if ($folders.Count -gt 0) { return Select-ImageFile -File @($folders | ForEach-Object { Get-DirectoryImage -Path $_ }) -Origin ($folders -join ', ') -Preferred $Preferred }
+    if ($folders.Count -gt 0) { return Select-FolderImage -File @($folders | ForEach-Object { Get-DirectoryImage -Path $_ }) -Origin ($folders -join ', ') }
     Write-InstallLog -Message "\$relative does not exist on the installation media."
 }
 
 function Resolve-SmbImage {
-    # Image on a network share: Name, Location, and Size.
-    param([string]$Path, [string]$Preferred = '')
+    # Images in a path of a network share: Name, Location, and Size.
+    param([string]$Path)
     Connect-ImageShare -Path $Path
     while (Test-SmbDenied -Path $Path) { Connect-ImageShare -Path $Path -AccessDenied }
-    if (Test-Path -LiteralPath $Path -PathType Container) { return Select-ImageFile -File @(Get-DirectoryImage -Path $Path) -Origin $Path -Preferred $Preferred }
+    if (Test-Path -LiteralPath $Path -PathType Container) { return Select-FolderImage -File @(Get-DirectoryImage -Path $Path) -Origin $Path }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Stop-Install -Code 10008 -Message 'it does not exist or access is denied' }
-    New-Object psobject -Property @{ Name = $Path.Substring($Path.LastIndexOf('\') + 1); Location = $Path; Size = [long](Get-Item -LiteralPath $Path).Length }
+    New-Object psobject -Property @{ Name = $Path.Substring($Path.LastIndexOf('\') + 1); Location = $Path; Size = [long](Get-Item -LiteralPath $Path).Length; Listed = $false }
+}
+
+function Get-ImagePlace {
+    # Configured places of a source, without empty or repeated values.
+    param([ValidateSet('Media', 'Url', 'Smb')] [string]$Type)
+    $value = switch ($Type) { 'Media' { $ImagePath } 'Url' { $ImageUrl } 'Smb' { $ImageSmbPath -replace '/', '\' } }
+    $value | Where-Object { $_ } | Select-Object -Unique
 }
 
 function Get-ActiveSource {
     # Sources to use, in the configured order: listed in ImageSourceOrder and with a path.
-    foreach ($type in @($ImageSourceOrder | Select-Object -Unique)) {
-        if (($type -eq 'Media' -and $ImagePath) -or ($type -eq 'Url' -and $ImageUrl) -or ($type -eq 'Smb' -and $ImageSmbPath)) { $type }
+    foreach ($type in @($ImageSourceOrder | Select-Object -Unique)) { if (@(Get-ImagePlace -Type $type).Count -gt 0) { $type } }
+}
+
+function Select-SourceImage {
+    # Image of a source, among those of all its places. Nothing if the media does not have any. Asked: it was chosen among several.
+    # Preferred: name chosen in a source with more priority. PreferredAsked: it was chosen among several, so another name is never a fallback.
+    param([string]$Type, [psobject]$Media, [string]$Preferred = '', [bool]$PreferredAsked)
+    $places = @(Get-ImagePlace -Type $Type)
+    $found = @(); $failed = 0; $code = 0
+    foreach ($place in $places) {
+        if ($Type -ne 'Media') { Write-InstallLog -Message "Checking $(Get-SafeUrl -Url $place)" }
+        try {
+            $found += @(switch ($Type) {
+                    'Media' { Resolve-MediaImage -Media $Media -Path $place }
+                    'Url' { Resolve-UrlImage -Url $place }
+                    'Smb' { Resolve-SmbImage -Path $place }
+                })
+        } catch {
+            if ($places.Count -eq 1) { throw }
+            # The others can still be used.
+            $failed++; $code = $script:ExitCode; $script:ExitCode = 0
+            Write-InstallLog -Level WARN -Message "$(Get-SafeUrl -Url $place) skipped: $($_.Exception.Message)"
+        }
     }
+    # The same file can be in the list by itself and inside a folder.
+    $seen = @{}
+    $found = @($found | Where-Object { $_ -and -not $seen.ContainsKey($_.Location) } | ForEach-Object { $seen[$_.Location] = $true; $_ })
+    if ($found.Count -eq 0) {
+        if ($failed) { Stop-Install -Code $(if ($code) { $code } else { 10008 }) -Message "none of its $($places.Count) places has an image that can be used" }
+        return
+    }
+    $setting = @{ Media = 'ImagePath'; Url = 'ImageUrl'; Smb = 'ImageSmbPath' }[$Type]
+    $origin = if ($places.Count -eq 1) { Get-SafeUrl -Url $places[0] } else { "$setting ($($places.Count) places)" }
+    # One file, configured by itself, is a valid fallback with any name: whoever wrote it there says that it is the same image.
+    if (-not $PreferredAsked -and $places.Count -eq 1 -and -not $found[0].Listed) { $Preferred = '' }
+    $selected = Select-ImageFile -File $found -Origin $origin -Preferred $Preferred -ShowPlace:($places.Count -gt 1) -AlwaysAsk:($failed -gt 0)
+    if ($Type -eq 'Url' -and $selected.Listed) { $selected = Resolve-UrlImage -Url $selected.Location }   # Now the file itself
+    New-Object psobject -Property @{ Name = $selected.Name; Location = $selected.Location; Size = [long]$selected.Size; Asked = ($PreferredAsked -or $found.Count -gt 1 -or $failed -gt 0) }
 }
 
 function Resolve-ImageSource {
@@ -2110,6 +2194,7 @@ function Resolve-ImageSource {
     $sources = @()
     $failure = 0
     $chosenName = ''
+    $asked = $false
     $networkTried = $false
     foreach ($type in @(Get-ActiveSource)) {
         if ($type -ne 'Media' -and -not $networkTried) {
@@ -2117,19 +2202,10 @@ function Resolve-ImageSource {
             Connect-InstallNetwork -Media $Media
         }
         try {
-            $selected = switch ($type) {
-                'Media' { Resolve-MediaImage -Media $Media -Preferred $chosenName }
-                'Url' {
-                    Write-InstallLog -Message "Checking $(Get-SafeUrl -Url $ImageUrl)"
-                    Resolve-UrlImage -Url $ImageUrl -Preferred $chosenName
-                }
-                'Smb' {
-                    Write-InstallLog -Message "Checking $ImageSmbPath"
-                    Resolve-SmbImage -Path ($ImageSmbPath -replace '/', '\') -Preferred $chosenName
-                }
-            }
+            $selected = Select-SourceImage -Type $type -Media $Media -Preferred $chosenName -PreferredAsked $asked
             if (-not $selected) { continue }
             $chosenName = $selected.Name
+            $asked = $selected.Asked
             Write-InstallLog -Message "Image found ($type): $(Get-SafeUrl -Url $selected.Location)"
             $trust = Resolve-ImageTrust -Name $selected.Name -ImageLocation $selected.Location -Size $selected.Size
             # The editions of a URL image are known only after downloading it.
@@ -2172,7 +2248,7 @@ function Get-SourceImage {
                 if ($internxt) { Save-InternxtImage -Url $item.Location -Destination $download } else { Save-UrlImage -Url $item.Location -Destination $download }
             } else { $file = $download = Save-SmbImage -Path $item.Location -Destination $Directory }
             if (-not $item.Verified) { Assert-ImageHash -Path $file -Trust $item.Trust }
-            if ($script:LocalSource -notcontains $item.Type) { $item.Detail = Get-ImageDetail -Path $file }
+            if ($script:LocalSource -notcontains $item.Type) { $item.Detail = Get-ImageDetail -Path $file -Chosen $item.Detail }
             $script:ExitCode = 0
             return New-Object psobject -Property @{ Path = $file; Detail = $item.Detail; Trust = $item.Trust }
         } catch {
@@ -2200,8 +2276,9 @@ function Get-RequiredSpace {
 #region Internxt
 # A share link (https://.../sh/file/<id>/<code>) opens a web page, not the file. The API gives a temporary address of the file, which is stored
 # encrypted with AES-256 CTR, and its key. The share code and the key are never written to the log.
+# With a link to a folder (https://.../sh/folder/<id>/<code>), the API lists its files. In this script, # and a name after it mean one file of the folder.
 function Test-InternxtUrl {
-    # $true for the share links of InternxtDomain and its subdomains. Folder links are included, so they can be refused with a clear message.
+    # $true for the share links of InternxtDomain and its subdomains, to files and to folders.
     param([string]$Url)
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
@@ -2210,14 +2287,15 @@ function Test-InternxtUrl {
 }
 
 function Get-InternxtShare {
-    # Identifier (a GUID, written as Base64 in the link) and code of a share link.
+    # Kind (file or folder), identifier (a GUID, written as Base64 in the link), and code of a share link. File: name after #, in a link to a folder.
     param([string]$Url)
-    if ($Url -notmatch '/sh/file/([A-Za-z0-9_-]{22})/([^/?#]+)') {
-        Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is not a link to an Internxt file (https://.../sh/file/<id>/<code>). Folders cannot be used: share the image file"
+    if ($Url -notmatch '/sh/(file|folder)/([A-Za-z0-9_-]{22})/([^/?#]+)[^#]*(?:#(.+))?$') {
+        Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is not a complete Internxt link (https://.../sh/file/<id>/<code> or https://.../sh/folder/<id>/<code>)"
     }
-    $code = $Matches[2]
-    $bytes = [Convert]::FromBase64String($Matches[1].Replace('-', '+').Replace('_', '/') + '==')
-    New-Object psobject -Property @{ Id = ([guid]([BitConverter]::ToString($bytes) -replace '-', '')).ToString(); Code = $code }
+    $kind = $Matches[1]; $code = $Matches[3]
+    $file = if ($kind -eq 'folder' -and $Matches[4]) { [Uri]::UnescapeDataString($Matches[4]) } else { '' }
+    $bytes = [Convert]::FromBase64String($Matches[2].Replace('-', '+').Replace('_', '/') + '==')
+    New-Object psobject -Property @{ Kind = $kind; Id = ([guid]([BitConverter]::ToString($bytes) -replace '-', '')).ToString(); Code = $code; File = $file }
 }
 
 function Get-JsonValue {
@@ -2255,17 +2333,30 @@ function Invoke-InternxtApi {
     } finally { Remove-Item -LiteralPath $page, $headerFile -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
 }
 
-function Get-InternxtLink {
-    # Name, size, temporary address, and decryption data of a shared file. The address expires: a new one is requested for each download attempt.
-    param([string]$Url)
-    $share = Get-InternxtShare -Url $Url
-    $simple = @("x-share-code: $($share.Code)")
-    $full = $simple + 'internxt-client: powershell-script' + 'internxt-version: 1.0.0'
+function Get-InternxtHeader {
+    # Headers of a request about a share. The first form is the one of the official client. The second one is a fallback.
+    param([psobject]$Share)
+    $simple = @("x-share-code: $($Share.Code)")
+    , @($simple + 'internxt-client: powershell-script' + 'internxt-version: 1.0.0')
+    , $simple
+}
 
-    # The first form is the one of the official client. The others are fallbacks.
+function Get-InternxtFileName {
+    # Name with its extension, without the characters that Windows does not allow.
+    param([psobject]$Item)
+    $name = [string](Get-JsonValue -Object $Item -Name 'plainName')
+    $type = [string](Get-JsonValue -Object $Item -Name 'type')
+    if ($type) { $name = "$name.$type" }
+    $name -replace '[\x00-\x1F\x7F\\/:*?"<>|]', ''
+}
+
+function Get-InternxtMeta {
+    # What is shared: identifier (Uuid) and the data of the file or the folder (Item).
+    param([psobject]$Share)
+    $header = @(Get-InternxtHeader -Share $Share)
     $meta = $null; $status = @()
-    foreach ($form in @{ Header = $full; Query = '' }, @{ Header = $simple; Query = '' }, @{ Header = @(); Query = "?code=$([Uri]::EscapeDataString($share.Code))" }) {
-        $answer = Invoke-InternxtApi -Path "/drive/sharings/$($share.Id)/meta$($form.Query)" -Header $form.Header
+    foreach ($form in @{ Header = $header[0]; Query = '' }, @{ Header = $header[1]; Query = '' }, @{ Header = @(); Query = "?code=$([Uri]::EscapeDataString($Share.Code))" }) {
+        $answer = Invoke-InternxtApi -Path "/drive/sharings/$($Share.Id)/meta$($form.Query)" -Header $form.Header
         if ($answer.Data) { $meta = $answer.Data; break }
         $status += $answer.Status
     }
@@ -2273,12 +2364,52 @@ function Get-InternxtLink {
     $item = Get-JsonValue -Object $meta -Name 'item'
     $uuid = [string](Get-JsonValue -Object $item -Name 'uuid')
     if (-not $uuid) { $uuid = [string](Get-JsonValue -Object $meta -Name 'itemId') }
-    $size = [long](Get-JsonValue -Object $item -Name 'size')
-    if (-not $uuid -or $size -le 0) { Stop-Install -Code 10008 -Message 'Internxt did not give the identifier or the size of the file' }
+    if (-not $uuid) { Stop-Install -Code 10008 -Message "Internxt did not give the identifier of the $($Share.Kind)" }
+    New-Object psobject -Property @{ Uuid = $uuid; Item = $item }
+}
 
-    $body = ConvertTo-Json -InputObject @{ type = 'file'; fileUuids = @($uuid) } -Compress
+function Get-InternxtFolderFile {
+    # Files of a shared folder: Uuid, Name, Size, and Token, which the request of the download address needs. Subfolders are not searched.
+    param([psobject]$Share)
+    $folder = (Get-InternxtMeta -Share $Share).Uuid
+    $perPage = 30   # The same as the official client
+    for ($page = 0; $page -lt 100; $page++) {
+        $data = $null; $status = @()
+        foreach ($header in @(Get-InternxtHeader -Share $Share)) {
+            # The token goes empty: it is only for moving to a subfolder.
+            $answer = Invoke-InternxtApi -Path "/drive/sharings/public/items/$folder/files?token=&page=$page&perPage=$perPage" -Header $header
+            if ($answer.Data) { $data = $answer.Data; break }
+            $status += $answer.Status
+        }
+        if (-not $data) { Stop-Install -Code 10008 -Message "Internxt did not list the folder (HTTP $($status -join ', '))" }
+        $items = @(Get-JsonValue -Object $data -Name 'items' | Where-Object { $_ })
+        $token = [string](Get-JsonValue -Object $data -Name 'token')
+        foreach ($item in $items) {
+            New-Object psobject -Property @{ Uuid = [string](Get-JsonValue -Object $item -Name 'uuid'); Name = (Get-InternxtFileName -Item $item); Size = [long](Get-JsonValue -Object $item -Name 'size'); Token = $token }
+        }
+        if ($items.Count -lt $perPage) { return }
+    }
+}
+
+function Get-InternxtLink {
+    # Name, size, temporary address, and decryption data of a shared file. The address expires: a new one is requested for each download attempt.
+    param([string]$Url)
+    $share = Get-InternxtShare -Url $Url
+    if ($share.Kind -eq 'folder') {
+        if (-not $share.File) { Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is a folder, and one of its files was expected" }
+        $file = @(Get-InternxtFolderFile -Share $share | Where-Object { $_.Name -eq $share.File }) | Select-Object -First 1
+        if (-not $file) { Stop-Install -Code 10008 -Message "$($share.File) is not in the Internxt folder" }
+    } else {
+        $meta = Get-InternxtMeta -Share $share
+        $file = New-Object psobject -Property @{ Uuid = $meta.Uuid; Name = (Get-InternxtFileName -Item $meta.Item); Size = [long](Get-JsonValue -Object $meta.Item -Name 'size'); Token = '' }
+    }
+    if (-not $file.Uuid -or $file.Size -le 0) { Stop-Install -Code 10008 -Message 'Internxt did not give the identifier or the size of the file' }
+
+    $request = @{ type = 'file'; fileUuids = @($file.Uuid) }
+    if ($file.Token) { $request.token = $file.Token }
+    $body = ConvertTo-Json -InputObject $request -Compress
     $links = $null; $status = @()
-    foreach ($header in $full, $simple) {
+    foreach ($header in @(Get-InternxtHeader -Share $share)) {
         $answer = Invoke-InternxtApi -Path "/drive/sharings/public/$($share.Id)/download-links" -Header $header -Body $body
         if ($answer.Data) { $links = $answer.Data; break }
         $status += $answer.Status
@@ -2290,11 +2421,7 @@ function Get-InternxtLink {
     $key = [string](Get-JsonValue -Object $link -Name 'encryptionKey')
     $index = [string](Get-JsonValue -Object $link -Name 'index')
     if ($key -notmatch '^[0-9a-fA-F]{64}$' -or $index -notmatch '^[0-9a-fA-F]{32,}$') { Stop-Install -Code 10008 -Message 'Internxt gave decryption data in an unknown format' }
-
-    $name = [string](Get-JsonValue -Object $item -Name 'plainName')
-    $type = [string](Get-JsonValue -Object $item -Name 'type')
-    if ($type) { $name = "$name.$type" }
-    New-Object psobject -Property @{ Name = ($name -replace '[\x00-\x1F\x7F\\/:*?"<>|]', ''); Size = $size; Url = [string]$address[0]; Key = $key; Index = $index }
+    New-Object psobject -Property @{ Name = $file.Name; Size = $file.Size; Url = [string]$address[0]; Key = $key; Index = $index }
 }
 
 function Unprotect-InternxtFile {
@@ -2346,13 +2473,22 @@ function Unprotect-InternxtFile {
 }
 
 function Resolve-InternxtImage {
-    # Image behind an Internxt link: Name, Location, and Size. The first bytes are downloaded and decrypted, so a wrong key or link never costs a format.
+    # Images behind an Internxt link: Name, Location, and Size. With a file, its first bytes are downloaded and decrypted, so a wrong key or link never
+    # costs a format. A folder is only listed: the location of each image is the link of the folder, # and its name.
     param([string]$Url)
+    $share = Get-InternxtShare -Url $Url
+    if ($share.Kind -eq 'folder' -and -not $share.File) {
+        $base = $Url -replace '[?#].*$', ''
+        $files = @(Get-InternxtFolderFile -Share $share | Where-Object { $_.Name -match '\.(wim|esd)$' } | ForEach-Object {
+                New-Object psobject -Property @{ Name = $_.Name; Location = "$base#$([Uri]::EscapeDataString($_.Name))"; Size = $_.Size; Listed = $true }
+            })
+        return Select-FolderImage -File $files -Origin (Get-SafeUrl -Url $Url)
+    }
     $link = Get-InternxtLink -Url $Url
     Write-InstallLog -Message ('Internxt file: {0} ({1:N1} GB)' -f $link.Name, ($link.Size / 1GB))
     $size = Test-UrlImage -Url $link.Url -InternxtLink $link
     if ($size -gt 0 -and $size -ne $link.Size) { Stop-Install -Code 10008 -Message "the stored file has $size bytes, and Internxt reports $($link.Size)" }
-    New-Object psobject -Property @{ Name = $link.Name; Location = $Url; Size = $link.Size }
+    New-Object psobject -Property @{ Name = $link.Name; Location = $Url; Size = $link.Size; Listed = $false }
 }
 
 function Save-InternxtImage {

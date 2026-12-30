@@ -7,8 +7,9 @@
   "_ImageSourceOrder": "Order in which the image is looked for: Media, Url, Smb. A source that is not listed is not used. The network is set up only when Url or Smb is reached.",
   "ImageSourceOrder": ["Media", "Url", "Smb"],
 
-  "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each can be a .wim/.esd file or a folder; a web folder ends in / and needs directory listing enabled. ImageUrl can also be the share link of a file in Internxt.",
-  "_ImageExamples": "/images | https://server/images/ | //server/share/images | https://drive.internxt.com/sh/file/<id>/<code>",
+  "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each one accepts one place or a list, and each place can be a .wim/.esd file or a folder (subfolders are not searched). A web folder ends in / and needs directory listing enabled. ImageUrl also accepts share links of Internxt, to a file or to a folder. If a source has several images, it asks which one to use; with Format or WindowsOld there must be only one.",
+  "_ImageExamples": "/images | https://server/images/ | //server/share/images | https://drive.internxt.com/sh/file/<id>/<code> | https://drive.internxt.com/sh/folder/<id>/<code>",
+  "_ImageListExample": "[\"https://server/win10.wim\", \"https://server/images/\", \"https://drive.internxt.com/sh/folder/<id>/<code>\"]",
   "ImagePath": "/sources/install.wim",
   "ImageUrl": "",
   "ImageSmbPath": "",
@@ -16,7 +17,7 @@
   "_ImageFilter": "Folders only: file name filter, for example win11*.wim",
   "ImageFilter": "*",
 
-  "_ImageHash": "MD5, SHA1, SHA256, SHA384, or SHA512 (by length). RIPEMD160 requires ImageHashAlgorithm. With a folder, list the hash of every image: [\"...\", \"...\"]. Empty = no verification.",
+  "_ImageHash": "MD5, SHA1, SHA256, SHA384, or SHA512 (by length). RIPEMD160 requires ImageHashAlgorithm. With several images, list the hash of every one: [\"...\", \"...\"]. Empty = no verification.",
   "ImageHash": "",
   "ImageHashAlgorithm": "Auto",
 
@@ -25,7 +26,7 @@
   "_ImageSignaturePath": "Signature file or folder: https://server/signatures/ | //server/share/signatures | /signatures (media). Empty = next to the image (install.wim.sig.json) or, with an Internxt link, next to the script.",
   "ImageSignaturePath": "",
 
-  "_Edition": "Index or name. Required in unattended mode if the image has several editions or comes from a URL.",
+  "_Edition": "Index or name, as shown by Get-WindowsImage. Required in unattended mode if the image has several editions or comes from a URL.",
   "ImageIndex": 0,
   "ImageName": "",
 

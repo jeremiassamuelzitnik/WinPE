@@ -299,6 +299,19 @@ Describe 'Start-WinReinstall.ps1' {
         }
     }
 
+    Context 'Names of the editions' {
+        It 'reads the two names of each edition from the web list' {
+            $read = ConvertFrom-WimXml -Text '<WIM><IMAGE INDEX="2"><NAME>Windows 10 IoT Enterprise LTSC 2021</NAME><DISPLAYNAME>Windows 10 IoT Enterprise LTSC</DISPLAYNAME></IMAGE></WIM>'
+            "$($read.ImageName)|$($read.OtherName)" | Should -Be 'Windows 10 IoT Enterprise LTSC 2021|Windows 10 IoT Enterprise LTSC'
+        }
+        It 'WinPE gets the name that Windows shows, and not the one of the web list' {
+            $plan = New-Object psobject -Property @{ Action = 'Format'; Reserve = $true }
+            $web = New-Object psobject -Property @{ Type = 'Url'; Location = 'https://s/a.wim'; Detail = (New-Object psobject -Property @{ Index = 2; Name = 'LTSC 2021' }) }
+            $smb = New-Object psobject -Property @{ Type = 'Smb'; Location = '\\s\i\a.wim'; Detail = (New-Object psobject -Property @{ Index = 1; Name = 'LTSC' }) }
+            (ConvertFrom-PreparedText -Text (ConvertTo-PreparedText -Target $target -Plan $plan -Source $web, $smb -Name '' -WifiProfile '') -Letter C).Setting.ImageName | Should -Be 'LTSC'
+        }
+    }
+
     Context 'Internxt' {
         BeforeEach {
             $shared = New-Object psobject -Property @{ Name = 'install.wim'; Size = 5GB; Url = 'https://storage/x'; Key = 'k'; Index = 'i' }
