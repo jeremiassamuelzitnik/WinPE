@@ -169,6 +169,14 @@ Describe 'Start-WinReinstall.ps1' {
     }
 
     Context 'Questions' {
+        It 'DiskMode <Mode>: does not ask, and stops if it cannot be done' -TestCases @(@{ Mode = 'Format' }, @{ Mode = 'WindowsOld' }) {
+            param($Mode)
+            Mock Read-Host { throw 'it must not ask' }
+            Mock Get-Disk { New-RawDisk }
+            Mock Get-PartitionInfo { New-Object psobject -Property @{ GptType = $script:EspType } }
+            (Read-ReinstallPlan -Target $target -RequiredBytes 30GB -Mode $Mode).Action | Should -Be $Mode
+            Get-FailureCode { Read-ReinstallPlan -Target $target -RequiredBytes 900GB -Mode $Mode } | Should -Be 10016
+        }
         It 'disk: <Answer> -> <Expected>' -TestCases @(@{ Answer = @('1'); Expected = 'Format True' }, @{ Answer = @('r', '1'); Expected = 'Format False' }, @{ Answer = @('2'); Expected = 'WindowsOld True' }) {
             param($Answer, $Expected)
             $script:Answers = New-Object Collections.Queue (, $Answer)

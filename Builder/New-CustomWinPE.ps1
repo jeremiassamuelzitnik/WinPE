@@ -32,7 +32,7 @@
 
     Requirements: Windows 10/11 or Server x64, elevated PowerShell 5.1 or 7, Windows ADK + WinPE add-on
                   (or -InstallAdk), outbound HTTPS/HTTP access to Microsoft, Dell, and Intel.
-    Version     : 1.1.0 (2026-12-27)
+    Version     : 2.0.0 (2026-12-30)
     Author      : <fill in>
 
     Exit codes:
@@ -412,7 +412,8 @@ function Connect-WifiNetwork([string]$Ssid, [string]$Key, [string]$Authenticatio
 function Connect-WifiFromProfile([string[]]$ProfileFolder, [int]$TimeoutSec) {
     foreach ($folder in $ProfileFolder) {
         foreach ($file in @(Get-ChildItem -Path "$folder\*.xml" -ErrorAction SilentlyContinue)) {
-            try { $name = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).WLANProfile.name } catch { continue }
+            # Load detects the encoding of the file. Get-Content would damage names with accents.
+            try { $xml = New-Object Xml.XmlDocument; $xml.Load($file.FullName); $name = $xml.WLANProfile.name } catch { continue }
             Write-NetworkMessage "Wi-Fi: trying profile '$name'"
             netsh.exe wlan add profile filename="$($file.FullName)" user=all | Out-Null
             netsh.exe wlan connect name="$name" | Out-Null

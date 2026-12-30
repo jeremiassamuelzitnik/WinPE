@@ -1,4 +1,4 @@
-Win-Install 1.1.0 - Windows 10/11 installation from WinPE
+Win-Install 2.0.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -10,6 +10,7 @@ Signing\   Manage-ImageSigning.ps1 - creates keys and signs images
 Media\     Copy the "scripts" folder to the root of the installation media
            Win-Install.ps1        - runs in WinPE and installs Windows
            Start-WinReinstall.ps1 - runs in the Windows to be replaced
+           FirstBoot.ps1          - runs once in the new Windows (optional)
 Tests\     Automated tests (Pester 4.10.1)
 
 Quick path
@@ -19,8 +20,10 @@ Quick path
 4. If the image comes from an HTTPS server with your own CA or a self-signed
    certificate, copy that certificate to Media\scripts\certs. Internxt does
    not need any.
-5. Copy Media\scripts to the root of the media.
-6. Follow the tests in section 10 of the guide.
+5. Review Media\scripts\FirstBoot.ps1: it installs Chocolatey and several
+   applications. Edit its list, or delete the file to run nothing.
+6. Copy Media\scripts to the root of the media.
+7. Follow the tests in section 10 of the guide.
 
 What it does
 - Installs from a menu or unattended, with the image on the media, on an HTTPS
@@ -43,6 +46,11 @@ What it does
   restart. To download it in WinPE instead: "DownloadImageIn": "WinPE".
   The copy of WinPE that it prepares runs only the scripts and the settings of
   that folder, even if a USB drive or another disk also has a "scripts" folder.
+  With "DiskMode": "Format" or "WindowsOld", it does not ask about the disk, and
+  a countdown replaces the confirmation word: "Format" ERASES THE DISK.
+- First startup: the new Windows runs FirstBoot.ps1 once, as SYSTEM, with the
+  files of the "FirstBoot" folder next to it. It also gets the Wi-Fi networks of
+  the "wifi" folder and the one used in WinPE ("ConfigureWindowsWifi").
 - If the web server does not support partial downloads, the editions are listed
   after the download. If the image is downloaded in WinPE, that script warns and
   asks for the index, without checking it.

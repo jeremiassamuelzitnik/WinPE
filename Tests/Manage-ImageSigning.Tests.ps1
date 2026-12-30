@@ -77,11 +77,13 @@ Describe 'Image signing' {
         $common = $lab.Common
         & $tool -Action Rotate -ImagePath $lab.Image -KeyPassword $password @common 6>$null | Out-Null
         $keys = @(& $tool -Action List @common)
-        ($keys | ForEach-Object { $_.Status } | Sort-Object) -join ',' | Should -Be 'Active,Retired'   # Both can have the same second
-        $new = @(Import-TrustedKey -ScriptDirectory $common.PublicKeyPath | Where-Object { $_.KeyId -eq $keys[0].KeyId })
+        ($keys | ForEach-Object { $_.Status } | Sort-Object) -join ',' | Should -Be 'Active,Retired'
+        # By identifier, not by position: both can have the same second.
+        $newId = @($keys | Where-Object { $_.KeyId -ne $before[0].KeyId })[0].KeyId
+        $new = @(Import-TrustedKey -ScriptDirectory $common.PublicKeyPath | Where-Object { $_.KeyId -eq $newId })
         { Read-ImageSignature -Text ([IO.File]::ReadAllText($lab.Signature)) -Key $before } | Should -Not -Throw
         { Read-ImageSignature -Text ([IO.File]::ReadAllText($lab.Signature)) -Key $new } | Should -Not -Throw
-        & $tool -Action Revoke -KeyId $keys[1].KeyId -ImagePath $lab.Image -Force @common 6>$null | Out-Null
+        & $tool -Action Revoke -KeyId $before[0].KeyId -ImagePath $lab.Image -Force @common 6>$null | Out-Null
         { Read-ImageSignature -Text ([IO.File]::ReadAllText($lab.Signature)) -Key $before } | Should -Throw
         { Read-ImageSignature -Text ([IO.File]::ReadAllText($lab.Signature)) -Key $new } | Should -Not -Throw
         @(Get-ChildItem -LiteralPath $common.PublicKeyPath).Count | Should -Be 1

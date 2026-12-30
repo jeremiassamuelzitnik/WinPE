@@ -37,12 +37,19 @@
     That script can also leave the image on the disk, copied or downloaded before the restart (DownloadImageIn). To erase the whole disk, the image waits
     in a temporary partition: everything else is erased, and that partition is deleted, and its space used, when Windows has been applied.
 
+    FIRST STARTUP: if there is a FirstBoot.ps1 next to this script, the new Windows runs it once, as SYSTEM and without a window, when the first
+    startup has ended. The files it needs go in the FirstBoot folder, also next to this script: FirstBoot.ps1 finds them in "$PSScriptRoot\FirstBoot".
+    Exit code 0 = done, 3010 = done and restart. With any other, it is tried again. See FirstBootScript, FirstBootFolder, and TaskScript in unattend.xml.
+
+    WI-FI: the profiles of WifiProfilePath, and the network chosen in the menu, are also added to the new Windows (ConfigureWindowsWifi). Until then
+    they are stored encrypted, like the domain account.
+
     CONFIGURATION: WinPE calls this script without parameters. Values are taken, from highest to lowest priority, from:
     the command line, the prepared reinstallation, Win-Install.json (next to the script, same names as the parameters), and the param() defaults.
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 1.1.0 (2026-12-27)
+    Version     : 2.0.0 (2026-12-30)
     Author      : <fill in>
 
     Exit codes:
@@ -239,6 +246,15 @@ param(
     [ValidateRange(12, 720)]
     [int]$DomainJoinRetryHours = 72,
 
+    # --- First startup (run by the answer file: it needs UnattendPath) ---
+    # Script that the new Windows runs once, as SYSTEM. Always next to this script. Empty = none. The default one is optional; any other must exist.
+    [ValidatePattern('^$|^[^\\/:*?"<>|]+\.ps1$')]
+    [string]$FirstBootScript = 'FirstBoot.ps1',
+
+    # Folder with the files that it needs, also next to this script. Optional. In the new Windows it is again next to FirstBootScript, with the same name.
+    [ValidatePattern('^$|^[^\\/:*?"<>|]+$')]
+    [string]$FirstBootFolder = 'FirstBoot',
+
     # --- Prepared reinstallation (Start-WinReinstall.ps1) ---
     # A preparation older than this is ignored, so a forgotten one can never erase a disk.
     [ValidateRange(1, 168)]
@@ -293,10 +309,14 @@ param(
     [ValidatePattern('^([A-Za-z]:)?[^:*?"<>|]+$')]
     [string]$WifiProfilePath = 'wifi',
 
+    # Also adds those profiles, and the network used in WinPE, to the new Windows. It does not depend on WifiMode. Needs the included answer file.
+    [bool]$ConfigureWindowsWifi = $true,
+
     # Seconds to wait for an IP address.
     [ValidateRange(5, 600)] [int]$EthernetTimeoutSec = 25,
     [ValidateRange(5, 600)] [int]$WifiTimeoutSec = 40,
 
+    # Attempts to download the image, to read its list of editions, and to check a web server that does not answer.
     [ValidateRange(1, 50)] [int]$DownloadRetry = 5,
     [ValidateRange(5, 300)] [int]$ConnectTimeoutSec = 30,
     # Maximum time to check that the image is available at the URL. With an Internxt link, it applies to each request. SMB uses the time limits of Windows.
@@ -344,6 +364,7 @@ $script:StagedDisk = -1           # Disk with the copy of WinPE that Start-WinRe
 $script:StagedLetter = ''
 $script:NetworkTried = $false
 $script:UncheckedServer = @()      # Start-WinReinstall.ps1: servers whose account could not be checked
+$script:FirstBootSize = [long]0    # Bytes of FirstBootScript and its folder
 $script:PreparedFolder = 'Win-Install.prepared'
 $script:LocalSource = @('Media', 'Folder', 'Disk')   # Images that are not downloaded: on the media, next to Start-WinReinstall.ps1, and prepared on the disk
 $script:EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
@@ -647,8 +668,9 @@ function Get-RelocationDisk {
 }
 
 function Copy-ScriptToMemory {
-    # Copies the script, configuration, public keys, signatures, server certificates, Wi-Fi profiles, and answer file. Returns the script path and the parameters that change.
-    param([string]$ScriptFile, [string]$ConfigFile, [string]$AnswerPath, [string]$Destination)
+    # Copies the script, configuration, public keys, signatures, server certificates, Wi-Fi profiles, answer file, and first boot files.
+    # Returns the script path and the parameters that change. SkipFirstBoot: those files are already next to the prepared image.
+    param([string]$ScriptFile, [string]$ConfigFile, [string]$AnswerPath, [string]$Destination, [switch]$SkipFirstBoot)
     [void][IO.Directory]::CreateDirectory($Destination)
     $result = @{ Script = (Join-Path $Destination (Split-Path -Path $ScriptFile -Leaf)); Parameter = @{} }
     [IO.File]::Copy($ScriptFile, $result.Script, $true)
@@ -679,6 +701,14 @@ function Copy-ScriptToMemory {
         if (-not $found) { Stop-Install -Code 10002 -Message "Answer file not found: $AnswerPath" }
         $result.Parameter['UnattendPath'] = Join-Path $Destination 'unattend.xml'
         [IO.File]::Copy($found, $result.Parameter['UnattendPath'], $true)
+    }
+    $firstBoot = if ($SkipFirstBoot) { $null } else { Get-FirstBootFile -Directory $scriptDirectory }
+    if ($firstBoot) {
+        $free = [long](New-Object IO.DriveInfo([IO.Path]::GetPathRoot($Destination))).AvailableFreeSpace
+        if ($free -lt $firstBoot.Size + 50MB) {
+            Stop-Install -Code 10016 -Message ('The first boot files take {0:N0} MB and there are {1:N0} MB free on {2}. Run the script from a USB drive, or from Windows with DownloadImageIn Windows. No disk was modified.' -f ($firstBoot.Size / 1MB), ($free / 1MB), [IO.Path]::GetPathRoot($Destination))
+        }
+        Copy-FirstBootFile -FirstBoot $firstBoot -Destination $Destination
     }
     Clear-ReadOnly -Path $Destination
     $result
@@ -1083,7 +1113,8 @@ function Connect-WifiNetwork([string]$Ssid, [string]$Key, [string]$Authenticatio
 function Connect-WifiFromProfile([string[]]$ProfileFolder, [int]$TimeoutSec) {
     foreach ($folder in $ProfileFolder) {
         foreach ($file in @(Get-ChildItem -Path "$folder\*.xml" -ErrorAction SilentlyContinue)) {
-            try { $name = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).WLANProfile.name } catch { continue }
+            # Load detects the encoding of the file. Get-Content would damage names with accents.
+            try { $xml = New-Object Xml.XmlDocument; $xml.Load($file.FullName); $name = $xml.WLANProfile.name } catch { continue }
             Write-NetworkMessage "Wi-Fi: trying profile '$name'"
             netsh.exe wlan add profile filename="$($file.FullName)" user=all | Out-Null
             netsh.exe wlan connect name="$name" | Out-Null
@@ -1488,14 +1519,28 @@ function Select-ImageIndex {
     $chosen
 }
 
+function Invoke-ImageRead {
+    # Runs a read of the image, with up to DownloadRetry attempts: over the network, it can fail once and work a few seconds later.
+    param([Parameter(Mandatory = $true)] [string]$Path, [Parameter(Mandatory = $true)] [scriptblock]$Read)
+    for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
+        try { return (& $Read) }
+        catch {
+            $problem = $_.Exception.Message
+            Write-InstallLog -Level WARN -Message "Could not read image $Path (attempt $attempt of $DownloadRetry): $problem"
+        }
+        if ($attempt -lt $DownloadRetry) { Start-Sleep -Seconds 5 }
+    }
+    Stop-Install -Code 10010 -Message "Could not read image ${Path}: $problem"
+}
+
 function Get-ImageDetail {
     # Selected index and expanded size. Rejects images that are not x64 Windows.
     param([string]$Path)
-    if (-not (Test-WimHeader -Path $Path)) { Stop-Install -Code 10010 -Message "Not a valid WIM or ESD: $Path" }
-    try { $images = @(Get-WindowsImage -ImagePath $Path) }
-    catch { Stop-Install -Code 10010 -Message "Could not read image ${Path}: $($_.Exception.Message)" }
+    # Only the reads are repeated. A file that is not a WIM fails at once, and the edition is asked only once.
+    if (-not (Invoke-ImageRead -Path $Path -Read { Test-WimHeader -Path $Path })) { Stop-Install -Code 10010 -Message "Not a valid WIM or ESD: $Path" }
+    $images = @(Invoke-ImageRead -Path $Path -Read { Get-WindowsImage -ImagePath $Path })
     $index = Select-ImageIndex -Image $images
-    $detail = Get-WindowsImage -ImagePath $Path -Index $index
+    $detail = Invoke-ImageRead -Path $Path -Read { Get-WindowsImage -ImagePath $Path -Index $index }
     if ([string]$detail.InstallationType -eq 'WindowsPE') { Stop-Install -Code 10010 -Message "Index $index is a WinPE image, not a Windows edition." }
     if ([string]$detail.Architecture -notmatch '^(9|x64|amd64)$') { Stop-Install -Code 10010 -Message "Index $index is not 64-bit (x64)." }
     $edition = if ($detail.PSObject.Properties['EditionId']) { [string]$detail.EditionId } else { '' }
@@ -1551,6 +1596,7 @@ function Invoke-Curl {
         $HeaderFile = $ownHeader = Join-Path $env:TEMP ('h-{0}.txt' -f [Guid]::NewGuid().ToString('N'))
         $Option += "dump-header = `"$($HeaderFile -replace '\\', '/')`""
     }
+    $attempt = 1
     try {
         while ($true) {
             $credential = if ($PublicServer) { $null } else { Get-ServerCredential -Server $server }
@@ -1566,6 +1612,16 @@ function Invoke-Curl {
                 }
                 Request-ServerCredential -Server $server -Reason $(if ($credential) { 'the user name or password was rejected' } else { 'the server requires credentials' })
                 foreach ($file in @($SampleFile, $HeaderFile | Where-Object { $_ })) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+                continue
+            }
+            # A check without any answer: name not resolved, no connection, or time limit. With a slow DNS, or a network that has just started, the next
+            # attempt usually works. Downloads have their own attempts.
+            if (-not $ShowProgress -and $attempt -lt $DownloadRetry -and @(5, 6, 7, 28, 52, 55, 56) -contains $result.ExitCode -and (Get-HttpStatus -HeaderFile $HeaderFile) -eq 0) {
+                Write-InstallLog -Level WARN -Message "$server did not answer (attempt $attempt of $DownloadRetry): $(@($result.Output | Where-Object { $_ -match 'curl:' }) | Select-Object -First 1)"
+                foreach ($file in @($SampleFile, $HeaderFile | Where-Object { $_ })) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+                Start-Sleep -Seconds 5
+                $attempt++
+                if ($script:CheckWatch -and $script:CheckWatch.IsRunning) { $script:CheckWatch.Restart() }   # Each attempt has the whole time limit
                 continue
             }
             # 1 = redirect to http://. The rest are certificate and TLS errors. During the download they are retried like any other.
@@ -2129,7 +2185,7 @@ function Get-SourceImage {
 }
 
 function Get-RequiredSpace {
-    # Space needed on the Windows partition: downloaded file + expanded image + margin.
+    # Space needed on the Windows partition: downloaded file + expanded image + first boot files + margin.
     param([object[]]$Source)
     $needed = [long]0
     foreach ($item in $Source) {
@@ -2137,7 +2193,7 @@ function Get-RequiredSpace {
         $file = if (@('Media', 'Disk') -contains $item.Type) { [long]0 } else { [long]$item.Size }
         $needed = [Math]::Max($needed, $expanded + $file)
     }
-    $needed + $FreeSpaceMarginGB * 1GB
+    $needed + $script:FirstBootSize + $FreeSpaceMarginGB * 1GB
 }
 #endregion
 
@@ -2305,7 +2361,8 @@ function Save-InternxtImage {
     for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
         if ($attempt -gt 1) { Start-Sleep -Seconds 5 }
         Write-InstallLog -Message "Downloading $(Get-SafeUrl -Url $Url) (attempt $attempt of $DownloadRetry)"
-        try { $link = Get-InternxtLink -Url $Url }
+        # This loop already has its own attempts: those of Invoke-Curl would multiply them. The value is changed only inside this block.
+        try { $link = & { Set-Variable -Name DownloadRetry -Value 1; Get-InternxtLink -Url $Url } }
         catch { $script:ExitCode = 0; Write-InstallLog -Level WARN -Message $_.Exception.Message; continue }
         $have = if ([IO.File]::Exists($Destination)) { (New-Object IO.FileInfo($Destination)).Length } else { [long]0 }
         if ($have -lt $link.Size) {
@@ -2331,7 +2388,7 @@ function Save-InternxtImage {
 }
 #endregion
 
-#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript of unattend.xml)
+#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript and TaskScript of unattend.xml)
 function Get-ComputerBinding {
     # Firmware identifiers, the same in WinPE and in Windows. What is protected on one computer cannot be read on another.
     $product = Get-CimInstance -ClassName Win32_ComputerSystemProduct
@@ -2655,7 +2712,7 @@ function Request-DomainAccount {
         Write-Host "`n  ACCOUNT TO JOIN $Domain" -ForegroundColor Cyan
         $user = ''; $password = $null
         try {
-            $user = ([string](Read-Host '  User (name, DOMAIN\user, or user@domain; Enter = do not join)')).Trim()
+            $user = ([string](Read-Host "  User (name, DOMAIN\user, or user@domain; Enter = $(if ($DiskMode -eq 'Menu') { 'do not join' } else { 'stop' }))")).Trim()
             if ($user) { $password = Read-Host '  Password' -AsSecureString }
         } catch { Write-InstallLog -Level WARN -Message "The domain account cannot be requested: $($_.Exception.Message)"; $user = '' }
         if (-not $user) { return }
@@ -2761,6 +2818,144 @@ function Install-DomainJoin {
     } catch {
         Write-InstallLog -Level ERROR -Message "The domain join could not be prepared, and must be done by hand: $($_.Exception.Message)"
         try { Remove-ProtectedFile -Directory $directory -Name 'domain' } catch { Write-InstallLog -Level DEBUG -Message $_.Exception.Message }
+    }
+}
+#endregion
+
+#region First startup of the new Windows: script and Wi-Fi
+function Test-TaskAnswerFile {
+    # The new Windows does this with TaskScript, which AdminScript starts. An answer file without them cannot do it.
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $document = New-Object Xml.XmlDocument
+    $document.Load($Path)
+    $admin = $document.GetElementsByTagName('AdminScript')
+    $document.GetElementsByTagName('TaskScript').Count -eq 1 -and $admin.Count -eq 1 -and $admin.Item(0).InnerText -match 'Register-LaterTask'
+}
+
+function Get-FirstBootFile {
+    # FirstBootScript and FirstBootFolder of a folder, with their size. Nothing if the script is not there.
+    param([string]$Directory)
+    if (-not $FirstBootScript) { return }
+    $file = Join-Path $Directory $FirstBootScript
+    $folder = if ($FirstBootFolder) { Join-Path $Directory $FirstBootFolder } else { '' }
+    if ($folder -and -not [IO.Directory]::Exists($folder)) { $folder = '' }
+    if (-not [IO.File]::Exists($file)) {
+        if ($folder) { Write-InstallLog -Level WARN -Message "There is a $FirstBootFolder folder, but no ${FirstBootScript} next to it: nothing will run in the first startup." }
+        return
+    }
+    $files = @($file) + @(if ($folder) { [IO.Directory]::GetFiles($folder, '*', [IO.SearchOption]::AllDirectories) })
+    New-Object psobject -Property @{ Script = $file; Folder = $folder; Size = [long]($files | ForEach-Object { (New-Object IO.FileInfo($_)).Length } | Measure-Object -Sum).Sum }
+}
+
+function Copy-FirstBootFile {
+    # The script and its folder keep their names, one next to the other.
+    param([psobject]$FirstBoot, [string]$Destination)
+    [void][IO.Directory]::CreateDirectory($Destination)
+    [IO.File]::Copy($FirstBoot.Script, (Join-Path $Destination (Split-Path -Path $FirstBoot.Script -Leaf)), $true)
+    if ($FirstBoot.Folder) { Copy-Item -LiteralPath $FirstBoot.Folder -Destination $Destination -Recurse -Force -WhatIf:$false -Confirm:$false }
+    Clear-ReadOnly -Path $Destination
+}
+
+function Resolve-FirstBoot {
+    # Checked before the disk is touched. Nothing if there is no script.
+    param([string]$Directory, [string]$AnswerFile)
+    $script:FirstBootSize = [long]0
+    $found = Get-FirstBootFile -Directory $Directory
+    if (-not $found) {
+        if ($FirstBootScript -and $FirstBootScript -ne 'FirstBoot.ps1') { Stop-Install -Code 10002 -Message "FirstBootScript not found: $FirstBootScript" }
+        return
+    }
+    if (-not (Test-TaskAnswerFile -Path $AnswerFile)) { Stop-Install -Code 10002 -Message "To run $FirstBootScript, the answer file must include AdminScript and TaskScript, as the included unattend.xml does. To install without it, leave FirstBootScript empty." }
+    $problem = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($found.Script, [ref]$null, [ref]$problem)
+    if (@($problem).Count -gt 0) { Stop-Install -Code 10002 -Message "$FirstBootScript has a syntax error in line $($problem[0].Extent.StartLineNumber): $($problem[0].Message)" }
+    $script:FirstBootSize = $found.Size
+    Write-InstallLog -Message ('First boot script: {0}, {1} ({2:N1} MB)' -f $FirstBootScript, $(if ($found.Folder) { "with the $FirstBootFolder folder" } else { 'without a folder' }), ($found.Size / 1MB))
+    $found
+}
+
+function Install-FirstBoot {
+    # Leaves the script and its files in the new Windows, for TaskScript. A failure here does not cancel an installation that is otherwise complete.
+    param([psobject]$FirstBoot, [string]$WindowsLetter)
+    $directory = "${WindowsLetter}:\Windows\Win-Install"
+    try {
+        # They will run as SYSTEM: nobody else can be able to change them.
+        Set-PrivateFolder -Path $directory
+        Copy-FirstBootFile -FirstBoot $FirstBoot -Destination "$directory\FirstBoot"
+        Write-InstallLog -Level OK -Message "The new Windows will run $FirstBootScript in the first startup."
+    } catch {
+        Write-InstallLog -Level ERROR -Message "The first boot files could not be copied, and $FirstBootScript will not run: $($_.Exception.Message)"
+        try { if ([IO.Directory]::Exists("$directory\FirstBoot")) { [IO.Directory]::Delete("$directory\FirstBoot", $true) } } catch { Write-InstallLog -Level DEBUG -Message $_.Exception.Message }
+    }
+}
+
+function ConvertFrom-WifiProfile {
+    # Name and text of an exported profile. Fails if it cannot work on another computer. In the new Windows it connects by itself, also if it was manual.
+    param([Xml.XmlDocument]$Document)
+    $root = $Document.DocumentElement
+    $name = if ($root -and $root.LocalName -eq 'WLANProfile') { $root.SelectSingleNode("*[local-name()='name']") } else { $null }
+    if (-not $name) { throw 'it is not a Wi-Fi profile' }
+    if ($root.SelectSingleNode("//*[local-name()='protected' and translate(text(), 'TRUE', 'true')='true']")) { throw 'its password is encrypted and works only on the computer where it was exported. Export it again with: netsh wlan export profile key=clear' }
+    $mode = $root.SelectSingleNode("*[local-name()='connectionMode']")
+    if ($mode) { $mode.InnerText = 'auto' }
+    New-Object psobject -Property @{ Name = $name.InnerText; Xml = $Document.OuterXml }
+}
+
+function Export-WinPeWifi {
+    # Networks that WinPE knows, such as the one chosen in the menu. Nothing if Wi-Fi was not started.
+    param([string]$Folder)
+    $service = Get-Service -Name WlanSvc -ErrorAction SilentlyContinue
+    if (-not $service -or [string]$service.Status -ne 'Running') { return }
+    [void][IO.Directory]::CreateDirectory($Folder)
+    netsh.exe wlan export profile key=clear folder="$Folder" | Out-Null
+    Get-ChildItem -LiteralPath $Folder -Filter '*.xml' -File | ForEach-Object { $_.FullName }
+}
+
+function Get-WindowsWifiProfile {
+    # Wi-Fi profiles for the new Windows: the one that the previous Windows was using, those of WifiProfilePath, and those used in WinPE.
+    # In Start-WinReinstall.ps1, the networks of the running Windows are not exported. A profile that is not valid is a warning.
+    param([psobject]$Media, [string]$AnswerFile)
+    if (-not $ConfigureWindowsWifi) { return }
+    $result = @()
+    $temporary = Join-Path $env:TEMP 'Win-Install-wifi-export'
+    try {
+        if ($script:Prepared -and $script:Prepared.WifiProfile) {
+            $document = New-Object Xml.XmlDocument
+            $document.LoadXml($script:Prepared.WifiProfile)
+            $result += ConvertFrom-WifiProfile -Document $document
+        }
+        $folders = @(Get-UnattendCandidate -Path $WifiProfilePath -ScriptDirectory $PSScriptRoot -MediaLetter $Media.Letter | Where-Object { [IO.Directory]::Exists($_) })
+        $files = @($folders | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter '*.xml' -File | Sort-Object -Property Name | ForEach-Object { $_.FullName } })
+        if (-not $script:Preparing) { $files += @(Export-WinPeWifi -Folder $temporary) }
+        foreach ($file in $files) {
+            try {
+                $document = New-Object Xml.XmlDocument
+                $document.Load($file)
+                $item = ConvertFrom-WifiProfile -Document $document
+                if (@($result | ForEach-Object { $_.Name }) -cnotcontains $item.Name) { $result += $item }
+            } catch { Write-InstallLog -Level WARN -Message "Wi-Fi profile $(Split-Path -Path $file -Leaf) is not used in the new Windows: $($_.Exception.Message)" }
+        }
+    } catch { Write-InstallLog -Level WARN -Message "The Wi-Fi profiles could not be read: $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+    if ($result.Count -eq 0) { return }
+    $names = @($result | ForEach-Object { $_.Name }) -join ', '
+    if (-not (Test-TaskAnswerFile -Path $AnswerFile)) { Write-InstallLog -Level WARN -Message "The new Windows will not know the Wi-Fi networks ($names): the answer file does not include TaskScript, as the included unattend.xml does."; return }
+    Write-InstallLog -Message "Wi-Fi for the new Windows: $names"
+    $result
+}
+
+function Install-WindowsWifi {
+    # Leaves the profiles in the new Windows, protected, for TaskScript. A failure here does not cancel the installation.
+    param([object[]]$WifiProfile, [string]$WindowsLetter)
+    $directory = "${WindowsLetter}:\Windows\Win-Install"
+    try {
+        $data = @{ Created = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Network = @($WifiProfile | ForEach-Object { @{ Name = $_.Name; Xml = $_.Xml } }) }
+        Write-ProtectedFile -Directory $directory -Name 'wifi' -Text (ConvertTo-Json -InputObject $data -Depth 4 -Compress)
+        Write-InstallLog -Level OK -Message 'The new Windows will add the Wi-Fi networks in the first startup.'
+    } catch {
+        Write-InstallLog -Level ERROR -Message "The Wi-Fi networks could not be prepared for the new Windows: $($_.Exception.Message)"
+        try { Remove-ProtectedFile -Directory $directory -Name 'wifi' } catch { Write-InstallLog -Level DEBUG -Message $_.Exception.Message }
     }
 }
 #endregion
@@ -3480,7 +3675,7 @@ try {
     $relocationDisk = if ($RelocateScript) { Get-RelocationDisk -ScriptDirectory $PSScriptRoot } else { -1 }
     if ($relocationDisk -ge 0) {
         Write-InstallLog -Level WARN -Message "The script is on disk $relocationDisk. Copying it to RAM so that disk can be used.$(if (-not (Get-JsonValue -Object $script:Prepared -Name 'Image')) { ' An image stored on it will not be used.' })"
-        $copy = Copy-ScriptToMemory -ScriptFile $PSCommandPath -ConfigFile $ConfigPath -AnswerPath $UnattendPath -Destination (Join-Path $env:TEMP 'Win-Install.run')
+        $copy = Copy-ScriptToMemory -ScriptFile $PSCommandPath -ConfigFile $ConfigPath -AnswerPath $UnattendPath -Destination (Join-Path $env:TEMP 'Win-Install.run') -SkipFirstBoot:([bool](Get-JsonValue -Object $script:Prepared -Name 'Image'))
         $arguments = @{}
         foreach ($name in $PSBoundParameters.Keys) { $arguments[$name] = $PSBoundParameters[$name] }
         foreach ($name in $copy.Parameter.Keys) { $arguments[$name] = $copy.Parameter[$name] }
@@ -3558,10 +3753,13 @@ try {
 
     # --- Image, name, domain, and plan: no changes yet (except what the user does in the manual menu) ---
     $sources = @(Resolve-ImageSource -Media $media)
+    # Start-WinReinstall.ps1 leaves the first boot files next to the image that it prepared.
+    $firstBoot = Resolve-FirstBoot -AnswerFile $unattendFile -Directory $(if ($sources[0].Type -eq 'Disk') { $sources[0].Location.Substring(0, $sources[0].Location.LastIndexOf('\')) + '\FirstBoot' } else { $PSScriptRoot })
     $required = Get-RequiredSpace -Source $sources
     $newName = Resolve-ComputerName -AnswerFile $unattendFile
     $domain = Resolve-DomainJoin -Media $media -AnswerFile $unattendFile -Name $newName
     if ($domain) { Assert-DomainEdition -Source $sources }
+    $windowsWifi = @(Get-WindowsWifiProfile -Media $media -AnswerFile $unattendFile)   # Now that WinPE has already used its network, if it needed one
     if ($newName) { Set-UnattendComputerName -Path $unattendFile -Name $newName }
     $plan = if ($DiskMode -eq 'Menu') { Show-InstallMenu -Inventory $inventory } else { Get-UnattendedPlan -Inventory $inventory }
     Assert-PlanFeasible -Plan $plan -RequiredBytes $required
@@ -3574,6 +3772,7 @@ try {
     $summary = '{0}, SSD reserve {1:N0} GB, and install from {2}' -f $what, ($plan.ReserveMB / 1024), $sources[0].Type
     $targetText = 'disk {0}: {1} ({2:N0} GB)' -f $plan.Disk.Number, $plan.Disk.Name, ($plan.Disk.Size / 1GB)
     $identityText = 'Computer name: {0}. Domain: {1}' -f $(if ($newName) { $newName } else { 'the one in the answer file, or random' }), $(if ($domain) { $domain.Domain } else { 'none' })
+    $identityText += '. First boot script: {0}. Wi-Fi networks: {1}' -f $(if ($firstBoot) { $FirstBootScript } else { 'none' }), $windowsWifi.Count
     if ($SsdOverprovision -and -not $plan.ReserveMB -and $plan.Action -ne 'Partition') { Write-InstallLog -Message 'No SSD reserve is left: the disk is not an SSD, or the existing partitioning is kept.' }
     if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary. $identityText"; return }
     Write-InstallLog -Message "Target: $targetText"
@@ -3595,12 +3794,14 @@ try {
     $image = Get-SourceImage -Source $sources -Directory $workDirectory
 
     $free = [long](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($target.Windows):'").FreeSpace
-    if ($free -lt $image.Detail.ExpandedSize + $FreeSpaceMarginGB * 1GB) { Stop-Install -Code 10016 -Message ('{0:N1} GB are left and the image takes {1:N1} GB.' -f ($free / 1GB), ($image.Detail.ExpandedSize / 1GB)) }
+    if ($free -lt $image.Detail.ExpandedSize + $script:FirstBootSize + $FreeSpaceMarginGB * 1GB) { Stop-Install -Code 10016 -Message ('{0:N1} GB are left and the image takes {1:N1} GB.' -f ($free / 1GB), ($image.Detail.ExpandedSize / 1GB)) }
 
     Write-InstallLog -Message "Applying $($image.Detail.Name) $($image.Detail.Version) (index $($image.Detail.Index))"
     Install-WindowsImage -ImageFile $image.Path -Index $image.Detail.Index -Letter $target.Windows -ScratchDirectory "$workDirectory\scratch"
     if ($unattendFile) { Install-UnattendFile -Path $unattendFile -WindowsLetter $target.Windows }
     if ($domain) { Install-DomainJoin -Join $domain -Name $newName -EditionId $image.Detail.EditionId -WindowsLetter $target.Windows }
+    if ($windowsWifi.Count -gt 0) { Install-WindowsWifi -WifiProfile $windowsWifi -WindowsLetter $target.Windows }
+    if ($firstBoot) { Install-FirstBoot -FirstBoot $firstBoot -WindowsLetter $target.Windows }
     Write-InstallLog -Message 'Configuring boot'
     Install-BootFile -WindowsLetter $target.Windows -SystemLetter $target.System
     $script:OldState = $null   # New Windows ready: no longer undone

@@ -14,19 +14,21 @@
     3. Finds the image. A .wim or .esd file next to this script is used first, and then nothing is downloaded. Otherwise, uses the sources of
        Win-Install.json: asks for the accounts of the servers, checks the signature, and asks for the edition.
     4. Asks what to do with the disk, for the computer name (shows the serial number), and for the domain and its account, which it checks.
+       With DiskMode Format or WindowsOld it does not ask about the disk, and a countdown replaces the confirmation word.
     5. Shows the summary and asks for confirmation. Up to this point, nothing has changed.
     6. Copies the image that is next to the script, or downloads it (DownloadImageIn), and checks it. WinPE then needs no network. If the whole
        disk is going to be erased, the image goes to a temporary partition, made with unpartitioned space or by shrinking the one of this Windows.
        If that is not possible, a remote image is downloaded in WinPE, after the disk has been erased.
     7. Copies WinPE and the scripts to the disk, saves the answers encrypted, suspends BitLocker, and sets WinPE for the next boot only.
        That copy of WinPE runs only the scripts copied with it, even if a USB drive or another disk has a "scripts" folder.
+       FirstBoot.ps1 and its FirstBoot folder, if they are next to this script, are copied next to the image, so their size does not matter.
 
     The answers are kept in \Win-Install.prepared, which only SYSTEM and administrators can open. They are encrypted with a random key combined with
     the identifiers of this computer, are valid for PreparedMaxAgeHours (24), and are deleted when they are used, just before the disk is modified.
     If anything does not match in WinPE, the installation stops without modifying the disk.
 
     Requirements: Windows 10/11 x64 with UEFI, Windows PowerShell 5.1, and a WinPE built with New-CustomWinPE.ps1.
-    Version     : 1.1.0 (2026-12-27)
+    Version     : 2.0.0 (2026-12-30)
     Author      : <fill in>
 
     Exit codes: the same as Win-Install.ps1. The most common here:
@@ -408,18 +410,22 @@ function Select-UrlImage {
 function Read-ReinstallPlan {
     # What to do with the disk. Partitions cannot be changed from the Windows that is using them: for that, use the menu in WinPE.
     # Source: images that can be used, to decide where the one that is left on the disk will be (Stage).
-    param([psobject]$Target, [long]$RequiredBytes, [object[]]$Source = @())
+    # Mode Format or WindowsOld (DiskMode): nothing is asked, and if it cannot be done, it stops.
+    param([psobject]$Target, [long]$RequiredBytes, [object[]]$Source = @(), [ValidateSet('Menu', 'Format', 'WindowsOld')] [string]$Mode = 'Menu')
     $reserve = [bool]$SsdOverprovision
     while ($true) {
         Show-PartitionList -Disk $Target.Disk
-        Write-Host "`n  WHAT DO YOU WANT TO DO?" -ForegroundColor Cyan
-        Write-Host '    1. Erase the ENTIRE disk and install'
-        Write-Host '    2. Keep the data: move this Windows to Windows.old and install'
-        if ($Target.Disk.IsSsd) { Write-Host ('    R. Keep {0}% free for the SSD when erasing: {1}' -f $OverprovisionPercent, $(if ($reserve) { 'YES' } else { 'NO' })) }
-        Write-Host '    C. Cancel'
-        $answer = Read-Choice -Prompt '  Option' -Valid (@('1', '2', 'C') + @(if ($Target.Disk.IsSsd) { 'R' }))
-        if ($answer -eq 'C') { Stop-Install -Code 10018 -Message 'Canceled by the user. Nothing was changed.' }
-        if ($answer -eq 'R') { $reserve = -not $reserve; continue }
+        if ($Mode -ne 'Menu') { $answer = if ($Mode -eq 'Format') { '1' } else { '2' } }
+        else {
+            Write-Host "`n  WHAT DO YOU WANT TO DO?" -ForegroundColor Cyan
+            Write-Host '    1. Erase the ENTIRE disk and install'
+            Write-Host '    2. Keep the data: move this Windows to Windows.old and install'
+            if ($Target.Disk.IsSsd) { Write-Host ('    R. Keep {0}% free for the SSD when erasing: {1}' -f $OverprovisionPercent, $(if ($reserve) { 'YES' } else { 'NO' })) }
+            Write-Host '    C. Cancel'
+            $answer = Read-Choice -Prompt '  Option' -Valid (@('1', '2', 'C') + @(if ($Target.Disk.IsSsd) { 'R' }))
+            if ($answer -eq 'C') { Stop-Install -Code 10018 -Message 'Canceled by the user. Nothing was changed.' }
+            if ($answer -eq 'R') { $reserve = -not $reserve; continue }
+        }
         $plan = if ($answer -eq '1') { New-Object psobject -Property @{ Action = 'Format'; Disk = $Target.Disk; Partition = $null; ReserveMB = (Get-ReserveMB -Disk $Target.Disk -Enabled $reserve); Reserve = $reserve } }
         else { New-Object psobject -Property @{ Action = 'WindowsOld'; Disk = $Target.Disk; Partition = $Target.Partition; ReserveMB = 0; Reserve = $reserve } }
         try {
@@ -427,7 +433,10 @@ function Read-ReinstallPlan {
             $plan | Add-Member -MemberType NoteProperty -Name Stage -Value (Resolve-ImageStage -Target $Target -Plan $plan -Source $Source)
             return $plan
         }
-        catch { Write-InstallLog -Level WARN -Message $_.Exception.Message; $script:ExitCode = 0 }
+        catch {
+            if ($Mode -ne 'Menu') { throw }
+            Write-InstallLog -Level WARN -Message $_.Exception.Message; $script:ExitCode = 0
+        }
     }
 }
 
@@ -506,7 +515,7 @@ function Resolve-ImageStage {
     $isFolder = $Source[0].Type -eq 'Folder'
     if (-not $isFolder -and $DownloadImageIn -ne 'Windows') { return }
     if ($Plan.Action -ne 'Format') { return New-Object psobject -Property @{ Separate = $false; Place = $null } }
-    $bytes = [long]($Source | ForEach-Object { [long]$_.Size } | Measure-Object -Maximum).Maximum
+    $bytes = [long]($Source | ForEach-Object { [long]$_.Size } | Measure-Object -Maximum).Maximum + $script:FirstBootSize
     $known = @($Source | Where-Object { [long]$_.Size -le 0 }).Count -eq 0
     $place = $null
     if ($known) {
@@ -581,7 +590,7 @@ function Set-StayAwake {
 
 function Save-PreparedImage {
     # Leaves the image on the disk, checked. Returns what WinPE needs to find it and check it again, and the edition.
-    param([psobject]$Target, [psobject]$Stage, [object[]]$Source)
+    param([psobject]$Target, [psobject]$Stage, [object[]]$Source, [psobject]$FirstBoot)
     $partition = $null
     if ($Stage.Separate) {
         $partition = New-ImagePartition -Target $Target -Place $Stage.Place
@@ -591,7 +600,7 @@ function Save-PreparedImage {
         $relative = "\$($script:PreparedFolder)\image"
         $directory = Join-Path (Get-PreparedDirectory -Letter $Target.Letter) 'image'
         $free = [long](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($Target.Letter):'").FreeSpace
-        $needed = [long]($Source | ForEach-Object { [long]$_.Size } | Measure-Object -Maximum).Maximum + 3GB
+        $needed = [long]($Source | ForEach-Object { [long]$_.Size } | Measure-Object -Maximum).Maximum + $script:FirstBootSize + 3GB
         if ($free -lt $needed) { Stop-Install -Code 10016 -Message ('{0:N1} GB are free on {1}: and {2:N1} are needed for the image and WinPE.' -f ($free / 1GB), $Target.Letter, ($needed / 1GB)) }
     }
     Set-PrivateFolder -Path $directory
@@ -606,6 +615,7 @@ function Save-PreparedImage {
     if ($file -ne $final) { [IO.File]::Move($file, $final) }
     Clear-ReadOnly -Path $final
     $size = [long](New-Object IO.FileInfo($final)).Length
+    if ($FirstBoot) { Copy-FirstBootFile -FirstBoot $FirstBoot -Destination (Join-Path $directory 'FirstBoot') }
     $used = @($Source | Where-Object { $_.Trust -eq $image.Trust }) | Select-Object -First 1
     if ($partition) {
         try { Remove-PartitionAccessPath -DiskNumber $Target.Disk.Number -PartitionNumber $partition.Number -AccessPath "$($partition.Letter):" }
@@ -691,7 +701,7 @@ function Assert-PreparedAnswer {
 
 function Copy-PreparedScript {
     # Copies the scripts to Folder or, if it is empty, to \scripts, where WinPE looks for them. Returns $false if they have to stay on the removable media.
-    param([psobject]$Target, [string]$ConfigFile, [string]$AnswerFile, [string]$Folder = '')
+    param([psobject]$Target, [string]$ConfigFile, [string]$AnswerFile, [string]$Folder = '', [switch]$SkipFirstBoot)
     if (-not $Folder) {
         $Folder = Get-PreparedScriptDirectory -Letter $Target.Letter
         if ($PSScriptRoot -eq $Folder) { return $true }
@@ -704,7 +714,7 @@ function Copy-PreparedScript {
     $mark = Join-Path $Folder 'Win-Install.staged'
     Set-PrivateFolder -Path $folder
     [IO.File]::WriteAllText($mark, 'Created by Start-WinReinstall.ps1. Win-Install.ps1 deletes this folder.')
-    $copy = Copy-ScriptToMemory -ScriptFile $engine -ConfigFile $ConfigFile -AnswerPath $AnswerFile -Destination $folder
+    $copy = Copy-ScriptToMemory -ScriptFile $engine -ConfigFile $ConfigFile -AnswerPath $AnswerFile -Destination $folder -SkipFirstBoot:$SkipFirstBoot
     # In the copy, everything is next to the script.
     $file = Join-Path $folder 'Win-Install.json'
     $json = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) | ConvertFrom-Json } else { New-Object psobject }
@@ -857,7 +867,6 @@ try {
         }
         Write-InstallLog -Message "Configuration: $ConfigPath"
     }
-    Set-Variable -Name 'DiskMode' -Value 'Menu' -WhatIf:$false -Confirm:$false   # Here everything is asked. The answers decide the mode in WinPE
     if (-not $UnattendPath -and -not $settings.ContainsKey('UnattendPath')) { $UnattendPath = Get-DefaultUnattend -ScriptDirectory $PSScriptRoot }
 
     # --- Checks: nothing is changed ---
@@ -884,6 +893,8 @@ try {
         if (-not $answerFile) { Stop-Install -Code 10002 -Message "Answer file not found: $UnattendPath" }
         Assert-UnattendFile -Path $answerFile
     }
+    $firstBoot = Resolve-FirstBoot -Directory $PSScriptRoot -AnswerFile $answerFile
+    $windowsWifi = @(Get-WindowsWifiProfile -Media $media -AnswerFile $answerFile)
     $bootImage = if ($NoLocalBoot) { '' } else { Find-BootImage -Media $media -Wanted $BootImagePath }
     if ($bootImage) { Write-InstallLog -Message "WinPE: $bootImage" }
 
@@ -891,10 +902,11 @@ try {
     $sources = @(if ($folderImage) { $folderImage } else { Resolve-ImageSource -Media $media })
     $remote = @($sources | Where-Object { $_.Type -eq 'Url' })
     foreach ($source in $remote) { Select-UrlImage -Source $source -Defer:($DownloadImageIn -eq 'Windows') }
-    $plan = Read-ReinstallPlan -Target $target -RequiredBytes (Get-RequiredSpace -Source $sources) -Source $sources
+    $plan = Read-ReinstallPlan -Target $target -RequiredBytes (Get-RequiredSpace -Source $sources) -Source $sources -Mode $DiskMode
     if (-not $plan.Stage) { foreach ($source in @($remote | Where-Object { -not $_.Detail })) { Select-UrlImage -Source $source } }
     elseif (@($sources | Where-Object { -not $_.Detail }).Count -gt 0) { Write-InstallLog -Level WARN -Message "The editions cannot be listed yet: $($script:RangeProblem). If one has to be chosen, it will be asked after the download, before the restart." }
     $wifi = if ($plan.Stage) { '' } else { Resolve-WinPeNetwork -Source $sources }
+    if ($firstBoot -and -not $plan.Stage -and $firstBoot.Size -gt 200MB) { Write-InstallLog -Level WARN -Message ('The first boot files take {0:N0} MB, and WinPE will have to keep them in RAM. If they do not fit, it stops before modifying the disk.' -f ($firstBoot.Size / 1MB)) }
     if (-not $ComputerName -and $ComputerNameMode -ne 'Off' -and $answerFile -and (Test-ComputerName -Name $env:COMPUTERNAME)) { $ComputerName = $env:COMPUTERNAME }
     $newName = Resolve-ComputerName -AnswerFile $answerFile
     $system = Get-CimInstance -ClassName Win32_ComputerSystem
@@ -903,6 +915,7 @@ try {
     if ($domain) { Assert-DomainEdition -Source $sources }
 
     # --- Summary and confirmation ---
+    $keepsWifi = $ConfigureWindowsWifi -and (Test-TaskAnswerFile -Path $answerFile)
     $detail = $sources[0].Detail
     $stageText = if (-not $plan.Stage) { if ($sources[0].Type -eq 'Media') { 'used from the media, which must stay connected' } else { 'downloaded in WinPE, after the restart' } }
     else { '{0} now, before the restart{1}' -f $(if ($folderImage) { 'copied' } else { 'downloaded' }), $(if ($plan.Stage.Separate) { ', to a temporary partition of {0:N1} GB{1}' -f ($plan.Stage.Place.Size / 1GB), $(if ($plan.Stage.Place.WindowsSize) { " taken from $($target.Letter):" }) }) }
@@ -914,6 +927,8 @@ try {
             ('           {0}' -f $stageText),
             ('Name:      {0}' -f $(if ($newName) { $newName } else { 'the one in the answer file, or random' })),
             ('Domain:    {0}' -f $(if ($domain) { '{0}, with {1} ({2})' -f $domain.Domain, $domain.Credential.UserName, $(if ($domain.Checked) { 'checked' } else { 'NOT CHECKED' }) } else { 'none' })),
+            ('Startup:   {0}' -f $(if ($firstBoot) { '{0} ({1:N1} MB)' -f $FirstBootScript, ($firstBoot.Size / 1MB) } else { 'no first boot script' })),
+            ('Wi-Fi:     {0}' -f $(if ($windowsWifi.Count -gt 0) { @($windowsWifi | ForEach-Object { $_.Name }) -join ', ' } elseif ($wifi -and $keepsWifi) { 'the one that this Windows is using' } else { 'none for the new Windows' })),
             ('WinPE:     {0}' -f $(if ($bootImage) { 'next startup, from this disk' } else { 'must be booted by hand' })))) {
         Write-Host "    $line"
         Write-InstallLog -Level DEBUG -Message $line
@@ -921,7 +936,12 @@ try {
     if (-not $request.Cmdlet.ShouldProcess("disk $($target.Disk.Number)", "Prepare the reinstallation ($($plan.Action))")) { Write-InstallLog -Message 'Simulation: nothing was changed.'; return }
     $isFormat = $plan.Action -eq 'Format'
     $question = if ($isFormat) { "After the restart, ALL the data on disk $($target.Disk.Number) WILL BE ERASED without asking again." } else { 'After the restart, this Windows will move to Windows.old without asking again.' }
-    if (-not (Confirm-ByWord -Message $question -Word $(if ($isFormat) { 'ERASE' } else { 'YES' }))) { Stop-Install -Code 10018 -Message 'Canceled by the user. Nothing was changed.' }
+    if ($DiskMode -eq 'Menu') { $confirmed = Confirm-ByWord -Message $question -Word $(if ($isFormat) { 'ERASE' } else { 'YES' }) }
+    else {
+        Write-InstallLog -Level WARN -Message "DiskMode is $DiskMode. $question"
+        $confirmed = Wait-Countdown -Seconds $CountdownSec
+    }
+    if (-not $confirmed) { Stop-Install -Code 10018 -Message 'Canceled by the user. Nothing was changed.' }
 
     # --- This Windows is modified from here on (everything can be undone with -Cancel) ---
     $changed = $true
@@ -934,17 +954,17 @@ try {
     }
     Remove-PreparedBoot -Letter $target.Letter
     $folder = Get-PreparedDirectory -Letter $target.Letter
-    $image = if ($stage) { Save-PreparedImage -Target $target -Stage $stage -Source $sources } else { $null }
+    $image = if ($stage) { Save-PreparedImage -Target $target -Stage $stage -Source $sources -FirstBoot $firstBoot } else { $null }
     if ($image -and $domain) { Assert-DomainEdition -Source $image }
     Write-ProtectedFile -Directory $folder -Name 'install' -Text (ConvertTo-PreparedText -Target $target -Plan $plan -Source $sources -Name $newName -Join $domain -WifiProfile $wifi -RootCertificate @(if (-not $image) { Get-PublicRoot -Source $sources }) -Image $image)
     Assert-PreparedAnswer -Directory $folder -Letter $target.Letter -Plan $plan -Name $newName -Join $domain -Image $image
     $scriptFolder = if ($bootImage) { Install-LocalBoot -Letter $target.Letter -BootImage $bootImage } else { '' }
-    $local = Copy-PreparedScript -Target $target -ConfigFile $ConfigPath -AnswerFile $answerFile -Folder $scriptFolder
+    $local = Copy-PreparedScript -Target $target -ConfigFile $ConfigPath -AnswerFile $answerFile -Folder $scriptFolder -SkipFirstBoot:([bool]$image)
     if (-not $scriptFolder) { Write-OtherScriptWarning -Target $target }
     if (Suspend-TargetBitLocker -Letter $target.Letter -RebootCount $BitLockerRebootCount) { [IO.File]::WriteAllText((Join-Path $folder 'bitlocker.txt'), 'BitLocker was suspended by Start-WinReinstall.ps1.') }
     Write-InstallLog -Level OK -Message "Reinstallation prepared. It is valid for $PreparedMaxAgeHours hours. To undo it: Start-WinReinstall.ps1 -Cancel"
     if (-not $local -or (-not $image -and @($sources | Where-Object { $_.Type -eq 'Media' }).Count -gt 0)) { Write-InstallLog -Level WARN -Message 'Leave the installation media connected: WinPE needs it.' }
-    if ($domain -and $wifi) { Write-InstallLog -Level WARN -Message 'The new Windows will not know the Wi-Fi network. Connect it after the first sign-in: the computer joins the domain when it has a network.' }
+    if ($domain -and $wifi -and -not $keepsWifi) { Write-InstallLog -Level WARN -Message 'The new Windows will not know the Wi-Fi network. Connect it after the first sign-in: the computer joins the domain when it has a network.' }
 
     if ($NoRestart -or $NoLocalBoot) { Write-InstallLog -Message $(if ($NoLocalBoot) { 'Restart the computer and boot WinPE.' } else { 'Restart the computer to begin.' }) }
     elseif (Wait-Countdown -Seconds $RestartCountdownSec) { $restart = $true }

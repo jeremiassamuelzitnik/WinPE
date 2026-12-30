@@ -12,8 +12,13 @@
   - ComputerName: Win-Install.ps1 writes the chosen name in the copy that it installs. The * means a random name.
   - Joins the domain only if Win-Install.ps1 left the account for it, encrypted, in %SystemRoot%\Win-Install. No account is ever
     written in this file. DomainScript does it when OOBE has ended, deletes the account, and restarts.
-  The editable values (name, keyboard, region, and time zone) are at the top of AdminScript, below.
-  Logs on the device: %SystemRoot%\Panther\Win-Install-Admin.log and Win-Install-Domain.log
+  - When OOBE has ended, TaskScript adds the Wi-Fi networks and runs FirstBoot.ps1. Each one has its own
+    scheduled task (Win-Install-Wifi and Win-Install-FirstBoot), which tries again, also after a restart, and deletes itself
+    when its work is done.
+  The editable values (name, keyboard, region, and time zone) are at the top of AdminScript, below. Those of the Wi-Fi and of
+  FirstBoot.ps1 (attempts and time limits), at the top of TaskScript.
+  Logs on the device: %SystemRoot%\Panther\Win-Install-Admin.log, and Win-Install-Domain, -Wifi, and -FirstBoot.
+  Output of FirstBoot.ps1: %SystemRoot%\Win-Install\FirstBoot-1.log (administrators only)
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="specialize">
@@ -67,6 +72,7 @@ $AnswerFile = "$env:SystemRoot\Panther\Unattend\Unattend.xml"
 $TaskName   = 'Win-Install-Admin'
 $RuleName   = 'Win-Install-Block'            # Temporary firewall rule
 $DomainFolder = "$env:SystemRoot\Win-Install"  # Account to join the domain, if any. Written by Win-Install.ps1
+$TaskFile   = "$DomainFolder\Win-Install-Tasks.ps1"  # TaskScript, below
 $StateKey   = 'HKLM:\SOFTWARE\Win-Install'   # Exists while anything is left to restore; survives restarts
 $ServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 
@@ -277,19 +283,23 @@ function Set-QuietFirstLogon {
     & reg.exe unload 'HKU\WinInstallDefault' 2>&1 | Out-Null
 }
 
-function Register-SetupTask([string]$Name, [string]$Element, [string]$File, [string]$FileStage) {
+function Register-SetupTask([string]$Name, [string]$Element, [string]$File, [string]$FileStage, [int]$LimitHours = 3, [switch]$Hourly) {
     # Saves a script of this answer file and runs it as SYSTEM, now and at each startup, until it removes its own task.
-    # Also runs at sign-in, because 'AtStartup' does not always fire when Windows Fast Startup is on.
+    # Also runs at sign-in, because 'AtStartup' does not always fire when Windows Fast Startup is on. Hourly: and every hour, if it is not running.
     $xml = New-Object Xml.XmlDocument
     $xml.Load("$env:SystemRoot\Panther\unattend.xml")
     [void][IO.Directory]::CreateDirectory((Split-Path -Path $File -Parent))
-    [IO.File]::WriteAllText($File, $xml.GetElementsByTagName($Element).Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
+    $text = $xml.GetElementsByTagName($Element).Item(0).InnerText
+    # Several tasks share TaskScript, and one that has already started could be reading it.
+    if (-not [IO.File]::Exists($File) -or [IO.File]::ReadAllText($File) -cne $text) { [IO.File]::WriteAllText($File, $text, (New-Object Text.UTF8Encoding($true))) }
+    $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+    if ($Hourly) { $triggers += New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1) }
     $task = @{
         TaskName  = $Name
         Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$File`" -Stage $FileStage"
-        Trigger   = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+        Trigger   = $triggers
         Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-        Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+        Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Hours $LimitHours)
     }
     Register-ScheduledTask @task -Force | Out-Null
     Start-ScheduledTask -TaskName $Name   # In case there is no restart between this phase and OOBE
@@ -303,8 +313,14 @@ function Register-FinalCheck {
 function Register-DomainJoin {
     # Only if Win-Install.ps1 left an account. The script goes in the same folder, which only SYSTEM and administrators can open.
     if (-not (Test-Path -LiteralPath "$DomainFolder\domain.dat")) { return }
-    Register-SetupTask -Name 'Win-Install-Domain' -Element 'DomainScript' -File "$DomainFolder\Win-Install-Domain.ps1" -FileStage 'Join'
+    Register-SetupTask -Name 'Win-Install-Domain' -Element 'DomainScript' -File "$DomainFolder\Win-Install-Domain.ps1" -FileStage 'Join' -LimitHours 12
     Write-AdminLog 'Domain join prepared. Log: Win-Install-Domain.log'
+}
+
+function Register-LaterTask {
+    # What is done when OOBE has ended. Each task stays until its work is done.
+    if (Test-Path -LiteralPath "$DomainFolder\wifi.dat") { Invoke-Step 'Wi-Fi task' { Register-SetupTask -Name 'Win-Install-Wifi' -Element 'TaskScript' -File $TaskFile -FileStage 'Wifi' -Hourly } }
+    if (Test-Path -LiteralPath "$DomainFolder\FirstBoot") { Invoke-Step 'first boot task' { Register-SetupTask -Name 'Win-Install-FirstBoot' -Element 'TaskScript' -File $TaskFile -FileStage 'FirstBoot' -LimitHours 12 } }
 }
 
 function Test-SetupRunning {
@@ -345,6 +361,7 @@ function Invoke-Step([string]$Name, [scriptblock]$Action) {
 function Invoke-Specialize {
     Invoke-Step 'final check' { Register-FinalCheck }
     Invoke-Step 'domain join' { Register-DomainJoin }
+    Register-LaterTask
     Invoke-Step 'first sign-in' { Set-QuietFirstLogon }
     # Blocks only if the task that undoes the block was registered.
     if ($BlockUpdates -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
@@ -407,14 +424,14 @@ $ErrorActionPreference = 'Stop'
 $Folder    = "$env:SystemRoot\Win-Install"
 $LogFile   = "$env:SystemRoot\Panther\Win-Install-Domain.log"
 $TaskName  = 'Win-Install-Domain'
-$FirstTask = 'Win-Install-Admin'   # Restores the network and prepares the local account. The join waits for it
+$FirstTask = 'Win-Install-Admin', 'Win-Install-FirstBoot'   # Restores the network and prepares the local account; runs FirstBoot.ps1. The join waits for them
 $FirstTaskMinutes = 45
 
 function Write-DomainLog([string]$Message) {
     Add-Content -LiteralPath $LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message) -Encoding UTF8
 }
 
-#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript of unattend.xml)
+#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript and TaskScript of unattend.xml)
 function Get-ComputerBinding {
     # Firmware identifiers, the same in WinPE and in Windows. What is protected on one computer cannot be read on another.
     $product = Get-CimInstance -ClassName Win32_ComputerSystemProduct
@@ -525,6 +542,15 @@ function Complete-Join([string]$Failure) {
     Show-Notice "Win-Install: this computer did not join the domain: $Failure. Join it by hand. Log: $LogFile"
 }
 
+function Test-FirstTask([double]$Minutes) {
+    # $true while the network can be blocked on purpose, Windows can restart, or FirstBoot.ps1 is running: the restart of the join would interrupt it.
+    foreach ($name in $FirstTask) {
+        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if ($task -and ($Minutes -lt $FirstTaskMinutes -or [string]$task.State -eq 'Running')) { return $true }
+    }
+    $false
+}
+
 function Invoke-Join {
     $current = Get-JoinState
     if ($current) { Write-DomainLog "The computer already belongs to $current."; Complete-Join ''; return }
@@ -534,10 +560,10 @@ function Invoke-Join {
     if ($join.ComputerName -and $env:COMPUTERNAME -ne $join.ComputerName) { Write-DomainLog "WARNING: the name is $($env:COMPUTERNAME) and not $($join.ComputerName). It will join with the current one." }
 
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (Test-FirstTask $watch.Elapsed.TotalMinutes) { Start-Sleep -Seconds 5 }
+    $watch.Restart()
     $last = -1
     while ($watch.Elapsed.TotalMinutes -lt $WaitMinutes) {
-        # Until that task ends, the network can be blocked on purpose and Windows can restart.
-        if ($watch.Elapsed.TotalMinutes -lt $FirstTaskMinutes -and (Get-ScheduledTask -TaskName $FirstTask -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 5; continue }
         if ([Math]::Abs(((Get-Date) - $created).TotalHours) -gt [int]$join.RetryHours) { Complete-Join "no domain controller answered in $($join.RetryHours) hours (last error: $last)"; return }
         $code = Join-Domain $join
         if (@(0, 2691) -contains $code) {   # 2691 = already joined
@@ -556,5 +582,215 @@ function Invoke-Join {
 
 if ($Stage -eq 'Join') { try { Invoke-Join } catch { Write-DomainLog "ERROR: $($_.Exception.Message)" } }
 ]]></DomainScript>
+    <TaskScript><![CDATA[
+# What the new Windows still has to do when OOBE has ended: Wi-Fi networks and FirstBoot.ps1. Runs as SYSTEM, one scheduled task for each stage.
+# A task deletes itself when its work is done: until then, it runs again in each startup and sign-in (Wifi, also every hour).
+param([ValidateSet('Wifi', 'FirstBoot', 'LoadOnly')] [string]$Stage = 'LoadOnly')
+
+# --- Editable values ---
+$RetrySeconds   = 60    # Time between attempts
+$WaitMinutes    = 120   # Time trying each time the task runs
+$WifiRetryHours = 72    # Without a Wi-Fi adapter, or its driver, the profiles are deleted after this time
+$FirstBootAttempts = 3        # FirstBoot.ps1: attempts, also counting those cut short by a restart
+$FirstBootMaxMinutes = 120    # FirstBoot.ps1: it is closed if it takes longer
+$NetworkWaitMinutes = 5       # FirstBoot.ps1: time waiting for a network. After that, it runs without it
+$KeepFirstBootFiles = $false  # $true = do not delete FirstBoot.ps1 and its folder when it ends well
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Folder    = "$env:SystemRoot\Win-Install"
+$LogFile   = "$env:SystemRoot\Panther\Win-Install-$Stage.log"
+$TaskName  = "Win-Install-$Stage"
+$AllTasks  = 'Win-Install-Wifi', 'Win-Install-FirstBoot'
+$ScriptFile = "$Folder\Win-Install-Tasks.ps1"
+$FirstTask = 'Win-Install-Admin'   # Until it ends, the network is blocked on purpose and Windows can restart
+$FirstTaskMinutes = 45
+
+function Write-TaskLog([string]$Message) {
+    Add-Content -LiteralPath $LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message) -Encoding UTF8
+}
+
+#region Protected data (this block is identical in Win-Install.ps1 and in DomainScript and TaskScript of unattend.xml)
+function Get-ComputerBinding {
+    # Firmware identifiers, the same in WinPE and in Windows. What is protected on one computer cannot be read on another.
+    $product = Get-CimInstance -ClassName Win32_ComputerSystemProduct
+    ('{0}|{1}' -f $product.UUID, $product.IdentifyingNumber).ToUpperInvariant() -replace '\s', ''
+}
+
+function Get-DerivedKey {
+    param([byte[]]$Key, [string]$Purpose)
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+    try { , $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$Purpose|$(Get-ComputerBinding)")) } finally { $hmac.Dispose() }
+}
+
+function Read-ProtectedFile {
+    # Reverses Write-ProtectedFile. Fails if a file is missing, was changed, or belongs to another computer.
+    param([string]$Directory, [string]$Name)
+    $key = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.key"))
+    $data = [IO.File]::ReadAllBytes((Join-Path $Directory "$Name.dat"))
+    if ($key.Length -ne 32 -or $data.Length -lt 64) { throw 'the file is damaged' }
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList (, (Get-DerivedKey -Key $key -Purpose 'verify'))
+    try { $hash = $hmac.ComputeHash($data, 0, $data.Length - 32) } finally { $hmac.Dispose() }
+    if ([Convert]::ToBase64String($hash) -cne [Convert]::ToBase64String($data, $data.Length - 32, 32)) { throw 'the file was changed or belongs to another computer' }
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = Get-DerivedKey -Key $key -Purpose 'encrypt'
+        $aes.IV = [byte[]]$data[0..15]
+        $decryptor = $aes.CreateDecryptor()
+        [Text.Encoding]::UTF8.GetString($decryptor.TransformFinalBlock($data, 16, $data.Length - 48))
+    } finally { $aes.Dispose() }
+}
+
+function Remove-ProtectedFile {
+    # Overwrites and deletes the key first: without it, the data is useless even if it could be recovered.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([string]$Directory, [string]$Name)
+    foreach ($file in (Join-Path $Directory "$Name.key"), (Join-Path $Directory "$Name.dat")) {
+        if (-not [IO.File]::Exists($file)) { continue }
+        $noise = New-Object byte[] ([int](New-Object IO.FileInfo($file)).Length)
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $random.GetBytes($noise) } finally { $random.Dispose() }
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+        try { $stream.Write($noise, 0, $noise.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Delete($file)
+    }
+}
+#endregion
+
+function Test-SetupRunning {
+    $setup = Get-ItemProperty -Path 'HKLM:\SYSTEM\Setup'
+    foreach ($name in 'SystemSetupInProgress', 'OOBEInProgress') {
+        if ($setup.PSObject.Properties[$name] -and [int]$setup.$name -ne 0) { return $true }
+    }
+    $false
+}
+
+function Wait-FirstTask {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $waited = $false
+    while ($watch.Elapsed.TotalMinutes -lt $FirstTaskMinutes -and ((Get-ScheduledTask -TaskName $FirstTask -ErrorAction SilentlyContinue) -or (Test-SetupRunning))) { $waited = $true; Start-Sleep -Seconds 5 }
+    if ($waited) { Start-Sleep -Seconds 30 }   # That task can restart Windows right after it deletes itself
+}
+
+function Test-Network {
+    # An adapter with a gateway.
+    [bool]@(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = TRUE' | Where-Object { $_.DefaultIPGateway }).Count
+}
+
+function Wait-Network([double]$Minutes) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Network)) {
+        if ($watch.Elapsed.TotalMinutes -ge $Minutes) { return $false }
+        Start-Sleep -Seconds 2
+    }
+    $true
+}
+
+function Complete-Task {
+    # The last task also deletes this script.
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    if (@(Get-ScheduledTask -TaskName $AllTasks -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $ScriptFile -Force -ErrorAction SilentlyContinue }
+}
+
+function Invoke-Program([string]$File, [string]$Argument, [int]$Minutes, [string]$Output) {
+    # Exit code, or 1460 if it was closed because it took too long. Waits only for the program itself, not for what it leaves running.
+    $process = Start-Process -FilePath $File -ArgumentList $Argument -WorkingDirectory "$Folder\FirstBoot" -RedirectStandardOutput "$Output.log" -RedirectStandardError "$Output-errors.log" -NoNewWindow -PassThru
+    [void]$process.Handle   # Without this, Windows PowerShell 5.1 does not keep the exit code
+    if ($process.WaitForExit($Minutes * 60000)) { return $process.ExitCode }
+    & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F | Out-Null
+    1460
+}
+
+#region Wi-Fi
+function Add-WifiNetwork([psobject]$Network) {
+    # netsh exit code. It fails if there is no Wi-Fi adapter yet. The password is in the file only while it is added.
+    $file = "$Folder\wifi-$([Guid]::NewGuid().ToString('N')).xml"
+    try {
+        [IO.File]::WriteAllText($file, $Network.Xml, (New-Object Text.UTF8Encoding($false)))
+        & netsh.exe wlan add profile "filename=$file" user=all | Out-Null
+        $LASTEXITCODE
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+function Connect-WifiNetwork([string]$Name) { & netsh.exe wlan connect "name=$Name" | Out-Null }
+
+function Complete-Wifi {
+    Remove-ProtectedFile -Directory $Folder -Name 'wifi'
+    Complete-Task
+}
+
+function Invoke-Wifi {
+    try { $data = Read-ProtectedFile -Directory $Folder -Name 'wifi' | ConvertFrom-Json }
+    catch { Write-TaskLog "ERROR: the Wi-Fi networks cannot be read: $($_.Exception.Message)"; Complete-Wifi; return }
+    $created = [datetime]::ParseExact([string]$data.Created, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $networks = @($data.Network)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $last = ''
+    while ($true) {
+        Start-Service -Name WlanSvc -ErrorAction SilentlyContinue
+        $failed = @($networks | Where-Object { (Add-WifiNetwork $_) -ne 0 } | ForEach-Object { $_.Name })
+        if ($failed.Count -eq 0) { break }
+        $text = $failed -join ', '
+        if ($text -ne $last) { Write-TaskLog "Not added yet: $text. There may be no Wi-Fi adapter, or no driver for it. Trying again."; $last = $text }
+        if ([Math]::Abs(((Get-Date) - $created).TotalHours) -gt $WifiRetryHours) { Write-TaskLog "ERROR: not added in $WifiRetryHours hours: $text. The profiles were deleted."; Complete-Wifi; return }
+        if ($watch.Elapsed.TotalMinutes -ge $WaitMinutes) { Write-TaskLog 'It will try again in an hour, or at the next startup or sign-in.'; return }
+        Start-Sleep -Seconds $RetrySeconds
+    }
+    Write-TaskLog "Added for all users: $(@($networks | ForEach-Object { $_.Name }) -join ', ')"
+    # Windows connects by itself. This only makes it faster, and leaves the result in the log.
+    foreach ($network in $networks) { if (-not (Test-Network)) { Connect-WifiNetwork $network.Name; [void](Wait-Network 0.5) } }
+    Write-TaskLog $(if (Test-Network) { 'There is a network connection.' } else { 'No network connection yet: Windows connects when one of them is in range.' })
+    Complete-Wifi
+}
+#endregion
+
+#region FirstBoot.ps1
+function Show-Notice([string]$Text) {
+    try { & "$env:SystemRoot\System32\msg.exe" * /time:0 $Text | Out-Null } catch { Write-TaskLog 'The notice could not be shown.' }
+}
+
+function Restart-Device { & "$env:SystemRoot\System32\shutdown.exe" /r /t 60 /c 'The first boot script ended. The computer will restart to finish.' | Out-Null }
+
+function Remove-FirstBootFile {
+    if ($KeepFirstBootFiles) { return }
+    try { Remove-Item -LiteralPath "$Folder\FirstBoot" -Recurse -Force } catch { Write-TaskLog "The files of the script could not be deleted: $($_.Exception.Message)" }
+}
+
+function Invoke-FirstBoot {
+    $file = @(Get-ChildItem -LiteralPath "$Folder\FirstBoot" -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.ps1' }) | Select-Object -First 1
+    if (-not $file) { Write-TaskLog 'ERROR: the script is not there.'; Complete-Task; return }
+    if (-not (Wait-Network $NetworkWaitMinutes)) { Write-TaskLog 'There is no network: the script runs without it.' }
+    $counter = "$Folder\FirstBoot.attempts"
+    while ($true) {
+        # Written before running it: an attempt that ends in a restart or a power cut also counts.
+        $attempt = 1 + $(if ([IO.File]::Exists($counter)) { [int][IO.File]::ReadAllText($counter) } else { 0 })
+        if ($attempt -gt $FirstBootAttempts) { break }
+        [IO.File]::WriteAllText($counter, [string]$attempt)
+        Write-TaskLog "Running $($file.Name) (attempt $attempt of $FirstBootAttempts). Output: $Folder\FirstBoot-$attempt.log"
+        try { $code = Invoke-Program -File "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$($file.FullName)`"" -Minutes $FirstBootMaxMinutes -Output "$Folder\FirstBoot-$attempt" }
+        catch { Write-TaskLog "ERROR: $($_.Exception.Message)"; $code = -1 }
+        Write-TaskLog "Exit code: $code"
+        if (@(0, 3010) -contains $code) {
+            Remove-FirstBootFile
+            [IO.File]::Delete($counter)
+            Complete-Task
+            if ($code -eq 3010) { Write-TaskLog 'Restarting in 60 seconds.'; Restart-Device }
+            return
+        }
+        if ($attempt -lt $FirstBootAttempts) { Start-Sleep -Seconds $RetrySeconds }
+    }
+    # The files are kept, to look for the problem and to run it by hand.
+    Write-TaskLog "ERROR: $($file.Name) did not end well in $FirstBootAttempts attempts. It will not run again. Its files are in $Folder\FirstBoot"
+    Complete-Task
+    Show-Notice "Win-Install: $($file.Name) did not end well. Log: $LogFile"
+}
+#endregion
+
+if ($Stage -eq 'LoadOnly') { return }
+try {
+    Wait-FirstTask
+    switch ($Stage) { 'Wifi' { Invoke-Wifi } 'FirstBoot' { Invoke-FirstBoot } }
+} catch { Write-TaskLog "ERROR: $($_.Exception.Message)" }
+]]></TaskScript>
   </Extensions>
-</unattend>
+</unattend>

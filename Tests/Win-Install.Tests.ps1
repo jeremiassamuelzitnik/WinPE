@@ -452,6 +452,14 @@ Describe 'AdminScript in unattend.xml' {
         Register-DomainJoin
         Assert-MockCalled Register-SetupTask -Times ([int]$Present) -Exactly -Scope It -ParameterFilter { $Name -eq 'Win-Install-Domain' -and $Element -eq 'DomainScript' -and $FileStage -eq 'Join' }
     }
+    It 'the first startup tasks are registered only if they have something to do (<Present>)' -TestCases @(@{ Present = $true }, @{ Present = $false }) {
+        param($Present)
+        Mock Test-Path { $Present } -ParameterFilter { $LiteralPath -like '*wifi.dat' -or $LiteralPath -like '*FirstBoot' }
+        Mock Register-SetupTask { }
+        Register-LaterTask
+        Assert-MockCalled Register-SetupTask -Times (2 * [int]$Present) -Exactly -Scope It
+        Assert-MockCalled Register-SetupTask -Times ([int]$Present) -Exactly -Scope It -ParameterFilter { $Name -eq 'Win-Install-FirstBoot' -and $Element -eq 'TaskScript' }
+    }
     It 'final check: <Case>' -TestCases @(
         @{ Case = 'all good, does not restart'; Changed = $false; Blank = $true; Session = $true; Restart = 0 }
         @{ Case = 'account disabled by OOBE, restarts once'; Changed = $true; Blank = $true; Session = $false; Restart = 1 }
@@ -1611,12 +1619,208 @@ Describe 'Image left on the disk by Start-WinReinstall.ps1' {
     }
 }
 
+Describe 'TaskScript in unattend.xml' {
+    BeforeAll {
+        foreach ($name in 'Get-CimInstance', 'Get-ScheduledTask', 'Unregister-ScheduledTask', 'Start-Service') { if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { Set-Item -Path "function:global:$name" -Value { param($ClassName, $Filter, $TaskName, $Name, $Confirm) } } }
+        if (-not $env:SystemRoot) { $env:SystemRoot = [IO.Path]::GetTempPath() }
+        $xml = New-Object Xml.XmlDocument
+        $xml.Load((Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'))
+        $file = Join-Path $TestDrive 'tasks.ps1'
+        [IO.File]::WriteAllText($file, $xml.GetElementsByTagName('TaskScript').Item(0).InnerText, (New-Object Text.UTF8Encoding($true)))
+        . $file -Stage LoadOnly
+        $script:Log = New-Object Collections.ArrayList
+        Mock Write-TaskLog { [void]$script:Log.Add($Message) }
+        Mock Unregister-ScheduledTask { }
+        Mock Get-ScheduledTask { }
+        Mock Start-Sleep { }
+        Mock Start-Service { }
+        Mock Show-Notice { }
+        Mock Restart-Device { }
+        Mock Wait-Network { $true }
+        Mock Remove-FirstBootFile { }
+        Mock Remove-ProtectedFile { }
+    }
+    BeforeEach { $script:Log.Clear() }
+
+    It 'the protected data code is the same as in Win-Install.ps1 and DomainScript' {
+        $engine = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')) -replace "`r", ''
+        foreach ($name in 'Get-ComputerBinding', 'Get-DerivedKey', 'Read-ProtectedFile', 'Remove-ProtectedFile') {
+            $pattern = "(?ms)^function $name \{.*?^\}"
+            $expected = [regex]::Match($engine, $pattern).Value
+            $expected | Should -Not -BeNullOrEmpty
+            foreach ($element in 'DomainScript', 'TaskScript') { [regex]::Match(($xml.GetElementsByTagName($element).Item(0).InnerText -replace "`r", ''), $pattern).Value | Should -BeExactly $expected }
+        }
+    }
+
+    Context 'First boot script' {
+        BeforeEach {
+            $Folder = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($Folder)
+            Mock Get-ChildItem { New-Object psobject -Property @{ Name = 'FirstBoot.ps1'; FullName = 'C:\x\FirstBoot.ps1'; Extension = '.ps1' } }
+        }
+        It 'code <Code>: done, restart <Restart>' -TestCases @(@{ Code = 0; Restart = 0 }, @{ Code = 3010; Restart = 1 }) {
+            param($Code, $Restart)
+            Mock Invoke-Program { $Code }
+            Invoke-FirstBoot
+            Assert-MockCalled Invoke-Program -Times 1 -Exactly -Scope It
+            Assert-MockCalled Remove-FirstBootFile -Times 1 -Exactly -Scope It
+            Assert-MockCalled Unregister-ScheduledTask -Times 1 -Exactly -Scope It
+            Assert-MockCalled Restart-Device -Times $Restart -Exactly -Scope It
+        }
+        It 'any other code is tried again; after the last attempt, the files stay and there is a notice' {
+            Mock Invoke-Program { 1 }
+            Invoke-FirstBoot
+            Assert-MockCalled Invoke-Program -Times $FirstBootAttempts -Exactly -Scope It
+            Assert-MockCalled Remove-FirstBootFile -Times 0 -Exactly -Scope It
+            Assert-MockCalled Show-Notice -Times 1 -Exactly -Scope It
+            Assert-MockCalled Unregister-ScheduledTask -Times 1 -Exactly -Scope It
+        }
+        It 'an attempt cut short by a restart also counts' {
+            [IO.File]::WriteAllText("$Folder\FirstBoot.attempts", [string]($FirstBootAttempts - 1))
+            Mock Invoke-Program { 1 }
+            Invoke-FirstBoot
+            Assert-MockCalled Invoke-Program -Times 1 -Exactly -Scope It
+        }
+    }
+
+    Context 'Wi-Fi' {
+        BeforeEach {
+            $script:Created = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Mock Read-ProtectedFile { ConvertTo-Json @{ Created = $script:Created; Network = @(@{ Name = 'Office'; Xml = '<x>pw-Secret</x>' }) } -Depth 4 }
+            Mock Test-Network { $true }
+        }
+        It 'adds the networks, and deletes the stored profiles and the task' {
+            Mock Add-WifiNetwork { 0 }
+            Invoke-Wifi
+            Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It -ParameterFilter { $Name -eq 'wifi' }
+            Assert-MockCalled Unregister-ScheduledTask -Times 1 -Exactly -Scope It
+            ($script:Log -join "`n") | Should -Not -Match 'pw-Secret'
+        }
+        It 'without an adapter it tries again, and keeps the task' {
+            $WaitMinutes = 0
+            Mock Add-WifiNetwork { 1 }
+            Invoke-Wifi
+            Assert-MockCalled Remove-ProtectedFile -Times 0 -Exactly -Scope It
+            Assert-MockCalled Unregister-ScheduledTask -Times 0 -Exactly -Scope It
+        }
+        It 'after WifiRetryHours it stops and deletes the profiles' {
+            $script:Created = (Get-Date).AddHours(-$WifiRetryHours - 1).ToString('yyyy-MM-dd HH:mm:ss')
+            Mock Add-WifiNetwork { 1 }
+            Invoke-Wifi
+            Assert-MockCalled Remove-ProtectedFile -Times 1 -Exactly -Scope It
+        }
+    }
+}
+
+Describe 'First startup of the new Windows, prepared by Win-Install.ps1' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { $script:Log += "$Level $Message`n" }
+        Mock Start-Sleep { }
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { return $script:ExitCode }; 'no error' }
+        $answer = Join-Path $PSScriptRoot '..\Media\scripts\unattend.xml'
+        $other = Join-Path $TestDrive 'other.xml'; [IO.File]::WriteAllText($other, '<unattend xmlns="urn:schemas-microsoft-com:unattend" />')
+        function New-WifiText([string]$Name, [string]$Protected = 'false') { "<?xml version=`"1.0`"?><WLANProfile xmlns=`"http://www.microsoft.com/networking/WLAN/profile/v1`"><name>$Name</name><connectionMode>manual</connectionMode><MSM><security><sharedKey><protected>$Protected</protected><keyMaterial>k</keyMaterial></sharedKey></security></MSM></WLANProfile>" }
+    }
+    BeforeEach {
+        $script:Log = ''; $script:Prepared = $null; $script:FirstBootSize = [long]0; $script:Preparing = $false
+        $folder = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($folder)
+    }
+    AfterEach { $script:Prepared = $null; $script:FirstBootSize = [long]0 }
+
+    It 'the script and its folder are found, measured, and copied' {
+        [IO.File]::WriteAllText((Join-Path $folder 'FirstBoot.ps1'), 'exit 0')
+        $data = Join-Path $folder 'FirstBoot'; [void][IO.Directory]::CreateDirectory((Join-Path $data 'sub'))
+        [IO.File]::WriteAllText((Join-Path (Join-Path $data 'sub') 'a.txt'), '1234')
+        $found = Resolve-FirstBoot -Directory $folder -AnswerFile $answer
+        $script:FirstBootSize | Should -Be 10
+        $copy = Join-Path $folder 'copy'
+        Copy-FirstBootFile -FirstBoot $found -Destination $copy
+        [IO.File]::Exists((Join-Path $copy 'FirstBoot.ps1')) | Should -Be $true
+        [IO.File]::Exists((Join-Path (Join-Path (Join-Path $copy 'FirstBoot') 'sub') 'a.txt')) | Should -Be $true
+    }
+    It 'its size counts as space needed' {
+        $source = New-Object psobject -Property @{ Type = 'Disk'; Size = 5GB; Detail = (New-Object psobject -Property @{ ExpandedSize = 15GB }) }
+        $before = Get-RequiredSpace -Source $source
+        $script:FirstBootSize = [long]1GB
+        (Get-RequiredSpace -Source $source) - $before | Should -Be 1GB
+    }
+    It 'without the script nothing happens; one with another name must exist' {
+        Resolve-FirstBoot -Directory $folder -AnswerFile $answer | Should -BeNullOrEmpty
+        $FirstBootScript = 'Mine.ps1'
+        Get-FailureCode { Resolve-FirstBoot -Directory $folder -AnswerFile $answer } | Should -Be 10002
+    }
+    It 'a syntax error, or an answer file without TaskScript, stops it before the disk is touched' {
+        [IO.File]::WriteAllText((Join-Path $folder 'FirstBoot.ps1'), 'if (')
+        Get-FailureCode { Resolve-FirstBoot -Directory $folder -AnswerFile $answer } | Should -Be 10002
+        [IO.File]::WriteAllText((Join-Path $folder 'FirstBoot.ps1'), 'exit 0')
+        Get-FailureCode { Resolve-FirstBoot -Directory $folder -AnswerFile $other } | Should -Be 10002
+    }
+    It 'the included FirstBoot.ps1 is valid, and reports its failures' {
+        $path = Join-Path $PSScriptRoot '..\Media\scripts\FirstBoot.ps1'
+        $problem = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$problem)
+        @($problem).Count | Should -Be 0
+        [IO.File]::ReadAllText($path) | Should -Match '(?m)^exit \$LASTEXITCODE'
+    }
+    It 'Wi-Fi profiles: accents are kept, they connect by themselves, and the ones that cannot work are left out' {
+        $ConfigureWindowsWifi = $true
+        $name = "Oficina Ca$([char]0xF1)uelas"
+        [IO.File]::WriteAllText((Join-Path $folder 'a.xml'), (New-WifiText $name), (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $folder 'b.xml'), (New-WifiText 'Locked' 'true'))
+        [IO.File]::WriteAllText((Join-Path $folder 'c.xml'), '<other />')
+        Mock Get-UnattendCandidate { $folder }
+        Mock Export-WinPeWifi { }
+        $found = @(Get-WindowsWifiProfile -Media (New-Object psobject -Property @{ Letter = @() }) -AnswerFile $answer)
+        $found.Count | Should -Be 1
+        $found[0].Name | Should -BeExactly $name
+        $found[0].Xml | Should -Match '<connectionMode>auto</connectionMode>'
+        ([regex]::Matches($script:Log, 'WARN')).Count | Should -Be 2
+    }
+    It 'Wi-Fi: nothing with ConfigureWindowsWifi false, or without TaskScript' {
+        [IO.File]::WriteAllText((Join-Path $folder 'a.xml'), (New-WifiText 'Office'))
+        Mock Get-UnattendCandidate { $folder }
+        Mock Export-WinPeWifi { }
+        $media = New-Object psobject -Property @{ Letter = @() }
+        $ConfigureWindowsWifi = $true
+        Get-WindowsWifiProfile -Media $media -AnswerFile $other | Should -BeNullOrEmpty
+        $ConfigureWindowsWifi = $false
+        Get-WindowsWifiProfile -Media $media -AnswerFile $answer | Should -BeNullOrEmpty
+    }
+    It 'reading the image: a failure is tried again up to DownloadRetry times' {
+        $DownloadRetry = 3
+        $script:Tries = 0
+        Invoke-ImageRead -Path 'x' -Read { $script:Tries++; if ($script:Tries -lt 3) { throw 'network' }; 'ok' } | Should -Be 'ok'
+        $script:Tries = 0
+        Get-FailureCode { Invoke-ImageRead -Path 'x' -Read { $script:Tries++; throw 'network' } } | Should -Be 10010
+        $script:Tries | Should -Be 3
+    }
+    It 'a check without an answer is tried again; one with an HTTP answer is not' {
+        $DownloadRetry = 3; $script:Tries = 0
+        Mock Invoke-CurlOnce { $script:Tries++; New-Object psobject -Property @{ ExitCode = 7; Output = @() } }
+        Mock Get-HttpStatus { 0 }
+        [void](Invoke-Curl -Url 'https://server.local/x' -PublicServer)
+        $script:Tries | Should -Be 3
+        $script:Tries = 0
+        Mock Get-HttpStatus { 503 }
+        [void](Invoke-Curl -Url 'https://server.local/x' -PublicServer)
+        $script:Tries | Should -Be 1
+    }
+}
+
 Describe 'Delivered settings file' {
     It 'every name is a parameter of Win-Install.ps1, and no account is preset' {
         $command = Get-Command (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
         $json = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.json')) | ConvertFrom-Json
         foreach ($property in @($json.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') })) { $command.Parameters.ContainsKey($property.Name) | Should -Be $true }
         "$($json.ObfuscatedCredential)$($json.DomainName)$($json.ComputerName)" | Should -Be ''
+    }
+    It 'no address, hash, or remote service is preset' {
+        $folder = Join-Path $PSScriptRoot '..\Media\scripts'
+        $json = [IO.File]::ReadAllText((Join-Path $folder 'Win-Install.json')) | ConvertFrom-Json
+        "$($json.ImageUrl)$($json.ImageSmbPath)$($json.ImageHash)$($json.ImageSignaturePath)" | Should -Be ''
+        $addresses = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $folder 'unattend.xml')), 'https?://[^\s"''<>]+') | ForEach-Object { $_.Value } | Select-Object -Unique)
+        $addresses -join ',' | Should -Be 'http://schemas.microsoft.com/WMIConfig/2002/State'
     }
 }
 

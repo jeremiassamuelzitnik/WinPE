@@ -64,7 +64,11 @@
   "DomainOU": "",
   "DomainController": "",
   "_DomainJoinRetryHours": "The new Windows keeps trying to join until a domain controller answers. After these hours it stops and deletes the account.",
-  "DomainJoinRetryHours": 72,
+  "DomainJoinRetryHours": 12,
+
+  "_FirstBoot": "Script that the new Windows runs once, as SYSTEM, when the first startup has ended, and folder with the files that it needs (inside the script: $PSScriptRoot/FirstBoot). Both next to Win-Install.ps1 and optional. Exit code 0 = done, 3010 = done and restart, any other = try again. FirstBootScript empty = none.",
+  "FirstBootScript": "FirstBoot.ps1",
+  "FirstBootFolder": "FirstBoot",
 
   "_NetworkOrder": "Order in which the connections are tried: Ethernet, Wifi. One that is not listed is not tried.",
   "NetworkOrder": ["Ethernet", "Wifi"],
@@ -72,16 +76,21 @@
   "WifiMode": "Prompt",
   "_WifiProfilePath": "Folder with exported Wi-Fi profiles (*.xml). Name only = next to the script; with a leading / = on the media.",
   "WifiProfilePath": "wifi",
+  "_ConfigureWindowsWifi": "true = the new Windows also gets those profiles and the network used in WinPE, and connects by itself. Export them with: netsh wlan export profile key=clear | false = only WinPE uses them",
+  "ConfigureWindowsWifi": true,
 
   "_AutoRestart": "true = restart after RestartDelaySec seconds if everything succeeded | false = do not restart",
   "AutoRestart": true,
   "RestartDelaySec": 3,
 
+  "_CountdownSec": "Format and WindowsOld: seconds to cancel with any key, also in Start-WinReinstall.ps1. ReinstallGuardHours: without questions, do not reinstall a computer installed this recently; 0 = off.",
   "CountdownSec": 10,
-  "ReinstallGuardHours": 12,
+  "ReinstallGuardHours": 1,
 
   "_PreparedMaxAgeHours": "Start-WinReinstall.ps1: a prepared reinstallation older than this is ignored.",
   "PreparedMaxAgeHours": 24,
   "_DownloadImageIn": "Start-WinReinstall.ps1: when the image of ImageUrl or ImageSmbPath is downloaded. Windows = before the restart | WinPE = after the restart. Not used if there is a .wim or .esd next to that script: it is copied, and nothing is downloaded.",
-  "DownloadImageIn": "Windows"
+  "DownloadImageIn": "Windows",
+  "_DownloadRetry": "Attempts to download the image, to read its list of editions, and to check a web server that does not answer.",
+  "DownloadRetry": 10
 }
