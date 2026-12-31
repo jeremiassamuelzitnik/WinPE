@@ -2037,7 +2037,7 @@ Describe 'Internxt' {
             }
         }
         It 'lists its images, also those after the first page' {
-            $found = @(Resolve-InternxtImage -Url $folder)
+            $found = @(Resolve-ShareImage -Url $folder)
             ($found | ForEach-Object { $_.Name }) -join ',' | Should -Be 'win 10.wim,win11.esd'
             $found[0].Location | Should -Be "$folder#win%2010.wim"
             ($script:Requests | Where-Object { $_ -like '*/items/*' }).Count | Should -Be 2
@@ -2059,12 +2059,12 @@ Describe 'Internxt' {
         It 'an image that is not there, or an empty folder, is code 10008' {
             Get-FailureCode { Get-InternxtLink -Url "$folder#other.wim" } | Should -Be 10008
             $ImageFilter = 'server*'
-            Get-FailureCode { Resolve-InternxtImage -Url $folder } | Should -Be 10008
+            Get-FailureCode { Resolve-ShareImage -Url $folder } | Should -Be 10008
         }
         It 'a list that mixes Internxt and an own server still uses certs' {
             $ImageSourceOrder = @('Url'); $ImageSignaturePath = ''; $ImageSmbPath = ''
-            $ImageUrl = $folder, $share; Test-InternxtOnly | Should -Be $true
-            $ImageUrl = $folder, 'https://server.local/images/'; Test-InternxtOnly | Should -Be $false
+            $ImageUrl = $folder, $share; Test-PublicServerOnly | Should -Be $true
+            $ImageUrl = $folder, 'https://server.local/images/'; Test-PublicServerOnly | Should -Be $false
         }
     }
 
@@ -2116,11 +2116,12 @@ Describe 'Internxt' {
         }
         It 'certs is still used if <Case>' -TestCases @(
             @{ Case = 'the image is on an own server'; Name = 'ImageUrl'; Value = 'https://server.local/install.wim' }
+            @{ Case = 'one of the images is on an own server'; Name = 'ImageUrl'; Value = @('https://drive.google.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view', 'https://server.local/install.wim') }
             @{ Case = 'the signature is on an own server'; Name = 'ImageSignaturePath'; Value = 'https://server.local/signatures/' }) {
             param($Case, $Name, $Value)
             Set-Variable -Name $Name -Value $Value
             $SignatureMode = 'Auto'
-            Test-InternxtOnly | Should -Be $false
+            Test-PublicServerOnly | Should -Be $false
             @(Get-ServerCertificateFile -ScriptDirectory $folder -MediaLetter @()).Count | Should -Be 1
         }
         It 'a certificate problem does not send anybody to certs' {
@@ -2135,6 +2136,203 @@ Describe 'Internxt' {
             $script:Added | Should -Be 0
             { Import-PublicRoot -Certificate 'AAAA' } | Should -Not -Throw
         }
+    }
+}
+
+Describe 'Google Drive' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { $script:Log += "$Message`n" }
+        Mock Write-Host { }
+        function Get-FailureCode([scriptblock]$Action) { $script:ExitCode = 0; try { & $Action | Out-Null } catch { $script:Reason = $_.Exception.Message; return $script:ExitCode }; 'no error' }
+        function New-DriveAnswer([string]$Header = '', [string]$Text = '', [int]$Status = 200, [string]$Address = 'https://drive.usercontent.google.com/download') {
+            New-Object psobject -Property @{ Status = $Status; Header = "HTTP/1.1 $Status X`r`n$Header`r`n"; Text = $Text; Address = [Uri]$Address }
+        }
+        $id = '1abcdefghijklmnopqrstuvwxyz012345'
+        $file = "https://drive.google.com/file/d/$id/view?usp=sharing"
+        $folder = "https://drive.google.com/drive/folders/$($id)?usp=drive_link"
+        # Same structure as the page of Google, with its line breaks and the images inside the links.
+        $list = '<html><head><title>Images</title></head><body>' + (@(
+                @('file/d/1win10000000000000000000000000000/view?usp=drive_web', 'win 10.wim'), @('file/d/1win11000000000000000000000000000/view?usp=drive_web&amp;resourcekey=0-Key', 'win11 &amp; more.esd')
+                @('file/d/1sig00000000000000000000000000000/view?usp=drive_web', 'win 10.wim.sig.json'), @('file/d/1twin1000000000000000000000000000/view', 'twin.wim'), @('file/d/1twin2000000000000000000000000000/view', 'twin.wim')
+                @('drive/folders/1sub00000000000000000000000000000', 'old.wim')) | ForEach-Object {
+                "<div class=`"flip-entry`"><a href=`"https://drive.google.com/$($_[0])`" target=`"_blank`"><div class=`"flip-entry-icon`"><img src=`"https://x/icon`" alt=`"`"/></div>`n<div class=`"flip-entry-title`">$($_[1])</div></a><div>6/25/22</div></div>" }) + '</body></html>'
+        $ready = "Content-Disposition: attachment; filename=`"install.wim`"; filename*=UTF-8''win%2010.wim`r`nContent-Range: bytes 0-255/5000000000"
+    }
+    BeforeEach {
+        $script:Log = ''; $script:Reason = ''; $script:Requests = @(); $script:ExitCode = 0; $DiskMode = 'Menu'; $ImageFilter = '*'; $ImageSignaturePath = ''; $DownloadRetry = 3; $script:ServerCredential = @{}
+        Mock Get-DriveAnswer { $script:Requests += $Url; if ($Url -like '*embeddedfolderview*') { New-DriveAnswer '' $list } else { New-DriveAnswer $ready '' 206 } }
+    }
+
+    Context 'Links' {
+        It '<Url> -> <Kind>' -TestCases @(
+            @{ Url = 'https://drive.google.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view?usp=sharing'; Kind = 'file' }
+            @{ Url = 'https://drive.google.com/file/u/1/d/1abcdefghijklmnopqrstuvwxyz012345/view'; Kind = 'file' }
+            @{ Url = 'https://drive.google.com/a/contoso.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view'; Kind = 'file' }
+            @{ Url = 'https://drive.google.com/open?id=1abcdefghijklmnopqrstuvwxyz012345'; Kind = 'file' }
+            @{ Url = 'https://drive.google.com/uc?export=download&id=1abcdefghijklmnopqrstuvwxyz012345'; Kind = 'file' }
+            @{ Url = 'https://drive.usercontent.google.com/download?id=1abcdefghijklmnopqrstuvwxyz012345&export=download'; Kind = 'file' }
+            @{ Url = 'https://drive.google.com/drive/folders/1abcdefghijklmnopqrstuvwxyz012345?usp=drive_link'; Kind = 'folder' }
+            @{ Url = 'https://drive.google.com/drive/u/0/folders/1abcdefghijklmnopqrstuvwxyz012345'; Kind = 'folder' }
+            @{ Url = 'https://drive.google.com/embeddedfolderview?id=1abcdefghijklmnopqrstuvwxyz012345#list'; Kind = 'folder' }) {
+            param($Url, $Kind)
+            Get-ShareService -Url $Url | Should -Be 'Google Drive'
+            $share = Get-DriveShare -Url $Url
+            "$($share.Kind) $($share.Id) $($share.File)" | Should -Be "$Kind $id "
+            Get-SafeUrl -Url $Url | Should -Match '1abcde\*\*\*$'
+        }
+        It 'other addresses are not: <Url>' -TestCases @(@{ Url = 'https://drive.google.com.evil.example/file/d/1abcdefghijklmnopqrstuvwxyz012345/view' }, @{ Url = 'https://server/drive/folders/1abcdefghijklmnopqrstuvwxyz012345' }, @{ Url = '\\server\drive\a.wim' }, @{ Url = '' }) {
+            param($Url)
+            Get-ShareService -Url $Url | Should -BeNullOrEmpty
+        }
+        It 'an incomplete link is code 10002' { Get-FailureCode { Get-DriveShare -Url 'https://drive.google.com/drive/my-drive' } | Should -Be 10002 }
+        It 'the log has the name of the image, and not the identifier' {
+            Get-SafeUrl -Url "$folder#win%2010.wim" | Should -Be 'https://drive.google.com/drive/folders/1abcde***/win 10.wim'
+        }
+        It 'the certificates of the own servers are not used' {
+            $ImageSourceOrder = @('Url'); $ImageUrl = $file, $folder, 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/abc'
+            Test-PublicServerOnly | Should -Be $true
+            Import-ServerCertificate -ScriptDirectory $TestDrive -MediaLetter @()
+            $script:Log | Should -Match 'Google Drive and Internxt: public certificate'
+        }
+    }
+
+    Context 'A file' {
+        It 'name, size, and address' {
+            $link = Get-DriveLink -Url $file
+            "$($link.Name) $($link.Size) $($link.Key)" | Should -Be 'win 10.wim 5000000000 '
+            $link.Url | Should -Be "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+        }
+        It 'an old link keeps its resource key' { (Get-DriveLink -Url "https://drive.google.com/file/d/$id/view?resourcekey=0-abc&usp=sharing").Url | Should -Match '&resourcekey=0-abc$' }
+        It 'if Google still asks for confirmation, it is given, but only to the same server' {
+            $script:Host2 = 'drive.usercontent.google.com'
+            Mock Get-DriveAnswer {
+                if ($Url -like '*uuid=a-b*') { return New-DriveAnswer $ready '' 206 }
+                New-DriveAnswer '' "<form id=`"download-form`" action=`"https://$($script:Host2)/download`" method=`"get`"><input type=`"submit`" value=`"x`"/><input type=`"hidden`" name=`"id`" value=`"$id`"><input type=`"hidden`" name=`"confirm`" value=`"t`"><input type=`"hidden`" name=`"uuid`" value=`"a-b`"></form>"
+            }
+            (Get-DriveLink -Url $file).Url | Should -Be "https://drive.usercontent.google.com/download?id=$id&confirm=t&uuid=a-b"
+            $script:Host2 = 'evil.example'
+            Get-FailureCode { Get-DriveLink -Url $file } | Should -Be 10008
+        }
+        It 'the reason of a refusal: <Case>' -TestCases @(
+            @{ Case = 'not shared'; Status = 200; Address = 'https://accounts.google.com/ServiceLogin'; Text = '<html>'; Expected = 'Anyone with the link' }
+            @{ Case = 'does not exist'; Status = 404; Address = 'https://drive.usercontent.google.com/download'; Text = '<html>'; Expected = 'HTTP 404.*Anyone with the link' }
+            @{ Case = 'daily limit'; Status = 200; Address = 'https://drive.usercontent.google.com/download'; Text = '<p class="uc-error-subcaption">Too many users have viewed or downloaded this file recently.</p>'; Expected = 'Too many users' }) {
+            param($Case, $Status, $Address, $Text, $Expected)
+            Mock Get-DriveAnswer { New-DriveAnswer '' $Text $Status $Address }
+            Get-FailureCode { Get-DriveLink -Url $file } | Should -Be 10008
+            $script:Reason | Should -Match $Expected
+        }
+    }
+
+    Context 'A folder' {
+        It 'lists its images, without subfolders, and decodes the names' {
+            (@(Resolve-ShareImage -Url $folder) | ForEach-Object { $_.Name }) -join '|' | Should -Be 'twin.wim|twin.wim|win 10.wim|win11 & more.esd'
+        }
+        It 'asks which one to use, and checks that one' {
+            $ImageSourceOrder = @('Url'); $ImageUrl = $folder
+            Mock Read-Choice { '2' }
+            Mock Test-UrlImage { 5000000000 }
+            $selected = Select-SourceImage -Type Url
+            "$($selected.Name) $($selected.Size) $($selected.Location)" | Should -Be "win 10.wim 5000000000 $folder#win%2010.wim"
+            Assert-MockCalled Test-UrlImage -Times 1 -Exactly -Scope It -ParameterFilter { $Url -like '*id=1win1000*' }
+        }
+        It 'two files with the same name are not guessed' {
+            Get-FailureCode { Get-DriveLink -Url "$folder#twin.wim" } | Should -Be 10008
+            $script:Reason | Should -Match '2 files named twin.wim'
+        }
+        It 'a file that is not there, a folder without images, or one that is not shared, is code 10008' {
+            Get-FailureCode { Get-DriveLink -Url "$folder#other.wim" } | Should -Be 10008
+            $ImageFilter = 'server*'
+            Get-FailureCode { Resolve-ShareImage -Url $folder } | Should -Be 10008
+            Mock Get-DriveAnswer { New-DriveAnswer '' '<html>' 404 }
+            Get-FailureCode { Resolve-ShareImage -Url $folder } | Should -Be 10008
+        }
+    }
+
+    Context 'Download' {
+        It 'resumes, checks the size, and does not decrypt' {
+            $target = Join-Path $TestDrive 'd.wim'; $script:Try = 0
+            Mock Start-Sleep { }
+            Mock Unprotect-InternxtFile { throw 'it is not encrypted' }
+            Mock Get-DriveLink { New-Object psobject -Property @{ Name = 'a.wim'; Size = [long]6; Url = 'https://x/y'; Key = ''; Index = '' } }
+            Mock Invoke-Curl { $script:Try++; $script:Requests += "$PublicServer $($Option -contains 'continue-at = -')"; [IO.File]::WriteAllText($target, ('abc' * $script:Try)); New-Object psobject -Property @{ ExitCode = $(if ($script:Try -eq 1) { 18 } else { 0 }); Output = @() } }
+            [IO.File]::WriteAllText($target, 'xxxxxx')   # Left by an earlier run, with the same size
+            Save-ShareImage -Url $file -Destination $target
+            [IO.File]::ReadAllText($target) | Should -Be 'abcabc'
+            $script:Requests -join ',' | Should -Be 'True False,True True'
+        }
+    }
+}
+
+Describe 'Signature in a shared folder' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { $script:Log += "$Message`n" }
+        Mock Get-InstallMedia { New-Object psobject -Property @{ Letter = @() } }
+        Mock Get-UnattendCandidate { $script:Asked = $Path; Join-Path $TestDrive $Path }
+        $drive = 'https://drive.google.com/drive/folders/1abcdefghijklmnopqrstuvwxyz012345?usp=sharing'
+        $internxt = 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/SecretCode'
+    }
+    BeforeEach {
+        $script:Log = ''; $script:Asked = ''; $script:Request = ''; $script:Shared = 'in the folder'; $ImageSignaturePath = ''; $SignatureMode = 'Required'; $ImageHash = @(); $script:TrustedKey = @('k'); $script:ExitCode = 0
+        Mock Get-ShareText { $script:Request = $Url; if ($script:Shared -eq 'fail') { Stop-Install -Code 10008 -Message 'no answer' }; $script:Shared }
+        Remove-Item -Path (Join-Path $TestDrive '*.json') -ErrorAction SilentlyContinue
+    }
+    It 'it is looked for next to the image: <Service>' -TestCases @(@{ Service = 'Internxt'; Link = 'internxt' }, @{ Service = 'Google Drive'; Link = 'drive' }) {
+        param($Service, $Link)
+        $base = Get-Variable -Name $Link -ValueOnly
+        Get-SignatureText -Name 'win 10.wim' -ImageLocation "$base#win%2010.wim" | Should -Be 'in the folder'
+        $script:Request | Should -Be "$base#win%2010.wim.sig.json"
+        $script:Asked | Should -Be ''
+        $script:Log | Should -Not -Match 'SecretCode|ghijklmnop'
+    }
+    It 'if it is not in the folder, or the folder fails, the one next to the script is used' {
+        [IO.File]::WriteAllText((Join-Path $TestDrive 'a.wim.sig.json'), 'next to the script')
+        foreach ($script:Shared in '', 'fail') { Get-SignatureText -Name 'a.wim' -ImageLocation "$internxt#a.wim" | Should -Be 'next to the script' }
+    }
+    It 'a link to one file has nothing next to it' {
+        [IO.File]::WriteAllText((Join-Path $TestDrive 'a.wim.sig.json'), 'next to the script')
+        Get-SignatureText -Name 'a.wim' -ImageLocation 'https://drive.google.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view' | Should -Be 'next to the script'
+        $script:Request | Should -Be ''
+    }
+    It 'ImageSignaturePath can be a link to <Case>' -TestCases @(
+        @{ Case = 'the folder'; Path = 'https://drive.google.com/drive/folders/1sig456789012345678901234567890123'; Expected = 'https://drive.google.com/drive/folders/1sig456789012345678901234567890123#a.wim.sig.json' }
+        @{ Case = 'the file'; Path = 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/x'; Expected = 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/x' }
+        @{ Case = 'one file of a folder'; Path = 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/x#my.json'; Expected = 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/x#my.json' }) {
+        param($Case, $Path, $Expected)
+        $ImageSignaturePath = $Path
+        [void](Get-SignatureText -Name 'a.wim' -ImageLocation '\\server\images\a.wim')
+        $script:Request | Should -Be $Expected
+    }
+    It 'without any signature, the message says where it was looked for' {
+        $script:Shared = ''
+        { Resolve-ImageTrust -Name 'a.wim' -ImageLocation "$internxt#a.wim" } | Should -Throw 'a.wim.sig.json, in the Internxt folder or next to the script'
+        $script:ExitCode | Should -Be 10020
+    }
+}
+
+Describe 'Text of a share link' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { }
+        # "0123456789abcdef" three times, encrypted with OpenSSL (AES-256 CTR).
+        $cipher = '8W6AnZuD+lPGLl/dZsHmF+bKFERo+xhTMbiLJQPulIIMM4Eiz6Wl8CptpAYxLzU+'
+        Mock Invoke-Curl { [IO.File]::WriteAllBytes($SampleFile, [Convert]::FromBase64String($cipher)); $script:Public = [bool]$PublicServer; New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+    }
+    It 'Internxt: it is decrypted' {
+        Mock Get-InternxtLink { New-Object psobject -Property @{ Name = 'a.wim.sig.json'; Size = [long]48; Url = 'https://storage/x'; Key = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'; Index = '00112233445566778899aabbffffffff' } }
+        Get-ShareText -Url 'https://share.internxt.com/sh/folder/ERERESIiMzNERFVVVVVVVQ/x#a.wim.sig.json' | Should -Be ('0123456789abcdef' * 3)
+        $script:Public | Should -Be $true
+    }
+    It 'a folder without that file gives an empty text, and a very large file is an error' {
+        Mock Get-DriveFolderFile { New-Object psobject -Property @{ Id = 'x'; ResourceKey = ''; Name = 'other.json'; Size = [long]0 } }
+        Get-ShareText -Url 'https://drive.google.com/drive/folders/1abcdefghijklmnopqrstuvwxyz012345#a.wim.sig.json' | Should -Be ''
+        Mock Get-DriveLink { New-Object psobject -Property @{ Name = 'a'; Size = 5GB; Url = 'https://x'; Key = ''; Index = '' } }
+        { Get-ShareText -Url 'https://drive.google.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view' } | Should -Throw 'too large'
     }
 }
 

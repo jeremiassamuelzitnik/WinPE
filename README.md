@@ -1,4 +1,4 @@
-Win-Install 2.1.0 - Windows 10/11 installation from WinPE
+Win-Install 2.2.0 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -12,6 +12,14 @@ Media\     Copy the "scripts" folder to the root of the installation media
            Start-WinReinstall.ps1 - runs in the Windows to be replaced
            FirstBoot.ps1          - runs once in the new Windows (optional)
 Tests\     Automated tests (Pester 4.10.1)
+
+New in 2.2.0
+- Signatures in Internxt: install.wim.sig.json is now looked for in the same
+  shared folder as the image. If it is not there, or the link is to one file,
+  it is looked for next to the script, as before.
+- Google Drive: ImageUrl accepts share links to a file or to a folder, with the
+  same functions as Internxt, also for signatures.
+- ImageSignaturePath accepts share links of both services.
 
 New in 2.1.0
 - ImagePath, ImageUrl, and ImageSmbPath accept one place or a list, and each
@@ -27,8 +35,8 @@ Quick path
 2. Prepare the Windows image and, optionally, sign it.
 3. Edit Media\scripts\Win-Install.json.
 4. If the image comes from an HTTPS server with your own CA or a self-signed
-   certificate, copy that certificate to Media\scripts\certs. Internxt does
-   not need any.
+   certificate, copy that certificate to Media\scripts\certs. Internxt and
+   Google Drive do not need any.
 5. Review Media\scripts\FirstBoot.ps1: it installs Chocolatey and several
    applications. Edit its list, or delete the file to run nothing.
 6. Copy Media\scripts to the root of the media.
@@ -36,8 +44,8 @@ Quick path
 
 What it does
 - Installs from a menu or unattended, with the image on the media, on an HTTPS
-  server, on an SMB share, or in Internxt (share link of a file or a folder).
-  Checks the signature or the hash of the image.
+  server, on an SMB share, or in Internxt or Google Drive (share link of a file
+  or a folder). Checks the signature or the hash of the image.
 - Several images: "ImageUrl": ["https://server/win10.wim", "https://server/images/"]
   With "DiskMode": "Format" or "WindowsOld" nothing is asked: there must be only
   one image, or only one that matches ImageFilter.
@@ -69,8 +77,9 @@ What it does
   asks for the index, without checking it.
 
 The automated tests pass, but no complete installation has been validated yet
-on real computers or with a real domain, and the links to Internxt folders have
-not been tested with the real service. Complete the tests in the guide before
+on real computers or with a real domain. The downloads from Google Drive, and the
+signatures in shared folders, were tested with a server that imitates those
+services, and not with the real ones. Complete the tests in the guide before
 production use.
 
 Never copy the private signing key, or the private key of a server certificate,

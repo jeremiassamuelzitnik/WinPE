@@ -312,6 +312,18 @@ Describe 'Start-WinReinstall.ps1' {
         }
     }
 
+    Context 'Google Drive' {
+        BeforeEach { $shared = New-Object psobject -Property @{ Name = 'install.wim'; Size = 5GB; Url = 'https://storage/x'; Key = ''; Index = '' } }
+        It 'the parts are read from the real address, without the account and without decrypting' {
+            Mock Get-DriveLink { $shared }
+            Mock Unprotect-InternxtFile { throw 'it is not encrypted' }
+            Mock Invoke-Curl { $script:Public = "$Url $([bool]$PublicServer)"; [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 206 Partial Content`r`n`r`n"); [IO.File]::WriteAllBytes($SampleFile, (New-Object byte[] $SampleByte)); New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+            Get-UrlImageEdition -Url 'https://drive.google.com/file/d/1abcdefghijklmnopqrstuvwxyz012345/view'
+            $script:Public | Should -Be 'https://storage/x True'
+            $script:RangeProblem | Should -Match 'header of the image'
+        }
+    }
+
     Context 'Internxt' {
         BeforeEach {
             $shared = New-Object psobject -Property @{ Name = 'install.wim'; Size = 5GB; Url = 'https://storage/x'; Key = 'k'; Index = 'i' }
@@ -319,7 +331,7 @@ Describe 'Start-WinReinstall.ps1' {
         It 'each part is decrypted at its position, and the account is not sent' {
             Mock Invoke-Curl { $script:Public = [bool]$PublicServer; [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 206 Partial Content`r`n`r`n"); [IO.File]::WriteAllText($SampleFile, 'abcd'); New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
             Mock Unprotect-InternxtFile { $script:At = $Offset }
-            [void](Get-UrlRange -Url $shared.Url -Offset 77 -Length 4 -InternxtLink $shared)
+            [void](Get-UrlRange -Url $shared.Url -Offset 77 -Length 4 -ShareLink $shared)
             "$($script:Public) $($script:At)" | Should -Be 'True 77'
         }
         It 'the editions are read from the temporary address, and decrypted' {
@@ -328,7 +340,7 @@ Describe 'Start-WinReinstall.ps1' {
             [BitConverter]::GetBytes([long]$xml.Length).CopyTo($header, 72); [BitConverter]::GetBytes([long]5000).CopyTo($header, 80)
             $script:Seen = @(); $script:Part = $header, $xml
             Mock Get-InternxtLink { $shared }
-            Mock Get-UrlRange { $script:Seen += "$Url $($InternxtLink.Key)"; if ($Offset -eq 0) { $script:Part[0] } else { $script:Part[1] } }
+            Mock Get-UrlRange { $script:Seen += "$Url $($ShareLink.Key)"; if ($Offset -eq 0) { $script:Part[0] } else { $script:Part[1] } }
             @(Get-UrlImageEdition -Url 'https://share.internxt.com/sh/file/ERERESIiMzNERFVVVVVVVQ/abc')[0].ImageName | Should -Be 'Windows 11 Pro'
             $script:Seen -join '|' | Should -Be 'https://storage/x k|https://storage/x k'
         }

@@ -15,10 +15,14 @@
     4. If the image is remote, downloads it to the prepared Windows partition, never to the media.
     5. Verifies the hash, applies the image, and configures UEFI boot and the recovery partition.
 
-    INTERNXT: ImageUrl can be the share link of a file (https://.../sh/file/<id>/<code>) or of a folder (https://.../sh/folder/<id>/<code>) in Internxt.
-    It is detected by its address, and the image is downloaded through the Internxt API and decrypted on the prepared Windows partition. Before touching
-    the disk, the link and the key are checked. To use one image of a folder without asking, add # and its name to the link: .../sh/folder/<id>/<code>#install.wim
-    Links protected with a password are not supported. Its certificate is public: the certs folder is not used with Internxt.
+    INTERNXT AND GOOGLE DRIVE: ImageUrl can be a share link of either service, to a file or to a folder. It is detected by its address. The disk is not
+    touched until the link has been checked. To use one image of a folder without asking, add # and its name to the link: .../folder-link#install.wim
+    The signature (install.wim.sig.json) is looked for in the same shared folder and, if it is not there, next to this script.
+    Their certificates are public: the certs folder is not used with them, and neither is the account of your servers.
+    - Internxt: https://.../sh/file/<id>/<code> or https://.../sh/folder/<id>/<code>. The image is downloaded through the Internxt API and decrypted on
+      the prepared Windows partition. Links protected with a password are not supported.
+    - Google Drive: https://drive.google.com/file/d/<id>/view or https://drive.google.com/drive/folders/<id>, shared with "Anyone with the link".
+      Google limits how much can be downloaded from a file each day.
 
     IMAGE SIGNATURE: if there are public keys (*.pub.json) next to this script, the image must have a valid signature
     (install.wim.sig.json, next to the image or in ImageSignaturePath) or match ImageHash. See SignatureMode.
@@ -51,7 +55,7 @@
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 2.1.0 (2026-12-30)
+    Version     : 2.2.0 (2026-12-31)
     Author      : <fill in>
 
     Exit codes:
@@ -126,8 +130,9 @@ param(
 
     # http(s) URL of a file or a folder (ending in /, with directory listing enabled on the server).
     # http:// is accepted only if RequireSecureConnection is $false.
-    # It can also be the share link of a file or a folder in Internxt: https://.../sh/file/<id>/<code> or https://.../sh/folder/<id>/<code>.
-    # Anyone with the link can read what is shared.
+    # It can also be the share link of a file or a folder in Internxt or Google Drive. Anyone with the link can read what is shared.
+    #   https://.../sh/file/<id>/<code> | https://.../sh/folder/<id>/<code>
+    #   https://drive.google.com/file/d/<id>/view | https://drive.google.com/drive/folders/<id>
     [ValidatePattern('^$|^https?://\S+$')]
     [string[]]$ImageUrl = @(),
 
@@ -138,6 +143,12 @@ param(
     # Address of the Internxt API. Always https://.
     [ValidatePattern('^https://[^\s?#]+$')]
     [string]$InternxtApiUrl = 'https://gateway.internxt.com',
+
+    # Addresses of Google Drive: the site, and the one that sends the files. Always https://.
+    [ValidatePattern('^https://[^\s?#]+$')]
+    [string]$GoogleDriveUrl = 'https://drive.google.com',
+    [ValidatePattern('^https://[^\s?#]+$')]
+    [string]$GoogleDriveDownloadUrl = 'https://drive.usercontent.google.com/download',
 
     # \\server\share\folder\image.wim, or just the folder.
     [ValidatePattern('^$|^[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/].*)?$')]
@@ -162,7 +173,8 @@ param(
 
     # Signature file, or folder with the signature files: http(s) URL, \\server\share\folder, or path. Name only: next to the script;
     # with a leading \: on the media. Empty = next to the image, with the same name plus .sig.json.
-    # With an Internxt image, empty = next to the script. It cannot be an Internxt link.
+    # It can also be a share link of Internxt or Google Drive, to the signature file or to its folder. With an image of one of those services,
+    # empty = in the same shared folder and, if it is not there or the link is to one file, next to the script.
     [ValidatePattern('^$|^https?://\S+$|^([A-Za-z]:)?[^:*?"<>|]+$')]
     [string]$ImageSignaturePath = '',
 
@@ -329,7 +341,7 @@ param(
     # Attempts to download the image, to read its list of editions, and to check a web server that does not answer.
     [ValidateRange(1, 50)] [int]$DownloadRetry = 5,
     [ValidateRange(5, 300)] [int]$ConnectTimeoutSec = 30,
-    # Maximum time to check that the image is available at the URL. With an Internxt link, it applies to each request. SMB uses the time limits of Windows.
+    # Maximum time to check that the image is available at the URL. With an Internxt or Google Drive link, it applies to each request. SMB uses the time limits of Windows.
     [ValidateRange(3, 60)] [int]$ImageCheckTimeoutSec = 8,
 
     # Root folders that belong to Windows and go to Windows.old. Everything else stays where it is.
@@ -1323,18 +1335,18 @@ function Read-ImageSignature {
 #endregion
 
 #region Secure connections and credentials
-function Test-InternxtOnly {
-    # $true if the only server is Internxt. Then the certificates of the own servers are not needed.
+function Test-PublicServerOnly {
+    # $true if the only servers are those of Internxt or Google Drive. Then the certificates of the own servers are not needed.
     $active = @(Get-ActiveSource)
-    if ($active -notcontains 'Url' -or @(Get-ImagePlace -Type Url | Where-Object { -not (Test-InternxtUrl -Url $_) }).Count -gt 0) { return $false }
+    if ($active -notcontains 'Url' -or @(Get-ImagePlace -Type Url | Where-Object { -not (Get-ShareService -Url $_) }).Count -gt 0) { return $false }
     if ($active -contains 'Smb' -and $SmbTransport -eq 'Quic') { return $false }
-    -not ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^https://')
+    -not ($SignatureMode -ne 'Off' -and $ImageSignaturePath -match '^https://' -and -not (Get-ShareService -Url $ImageSignaturePath))
 }
 
 function Get-ServerCertificateFile {
     # Files of ServerCertificatePath. A missing folder is normal; a missing file is an error.
     param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
-    if (-not $ServerCertificatePath -or (Test-InternxtOnly)) { return }
+    if (-not $ServerCertificatePath -or (Test-PublicServerOnly)) { return }
     $candidates = @(Get-UnattendCandidate -Path $ServerCertificatePath -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)
     $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
     if ($file) { return $file }
@@ -1368,7 +1380,11 @@ function Test-SelfSigned {
 function Import-ServerCertificate {
     # Loads the certificates and writes them to a file for curl. A damaged file is an error, so that it cannot go unnoticed.
     param([string]$ScriptDirectory, [AllowEmptyCollection()] [string[]]$MediaLetter)
-    if (Test-InternxtOnly) { Write-InstallLog -Message 'Internxt has a public certificate: the certificates in ServerCertificatePath are not used.'; return }
+    if (Test-PublicServerOnly) {
+        $service = @(Get-ImagePlace -Type Url | ForEach-Object { Get-ShareService -Url $_ } | Select-Object -Unique) -join ' and '
+        Write-InstallLog -Message "${service}: public certificate. The certificates in ServerCertificatePath are not used."
+        return
+    }
     $certificates = @()
     foreach ($file in @(Get-ServerCertificateFile -ScriptDirectory $ScriptDirectory -MediaLetter $MediaLetter)) {
         $name = Split-Path -Path $file -Leaf
@@ -1581,15 +1597,18 @@ function Get-ImageDetail {
 }
 
 function Get-SafeUrl {
-    # URL for the log, without credentials or query parameters (they may carry tokens), or the code of an Internxt link.
-    # A path of the media or of a share is returned as it is. With an image of an Internxt folder, its name goes at the end.
+    # URL for the log, without credentials or query parameters (they may carry tokens), or what gives access to a share link: the code in Internxt, and
+    # most of the identifier in Google Drive. With an image of a shared folder, its name goes at the end.
+    # A path of the media or of a share is returned as it is.
     param([string]$Url)
     if ($Url -notmatch '^https?://') { return $Url }
     $safe = ($Url -replace '[?#].*$', '') -replace '^(https?://)[^/@]*@', '$1'
-    if (Test-InternxtUrl -Url $Url) {
-        $safe = $safe -replace '(/sh/(file|folder)/[^/]+)/.*$', '$1/***'
-        if ($Url -match '/sh/folder/[^#]*#(.+)$') { $safe += '/' + [Uri]::UnescapeDataString($Matches[1]) }
-    }
+    $service = Get-ShareService -Url $Url
+    if (-not $service) { return $safe }
+    if ($service -eq 'Internxt') { $safe = $safe -replace '(/sh/(file|folder)/[^/]+)/.*$', '$1/***' }
+    elseif ($safe -match '/(d|folders)/') { $safe = $safe -replace '(/(d|folders)/[\w-]{1,6}).*$', '$1***' }
+    elseif ($Url -match '[?&]id=([\w-]{1,6})') { $safe += "?id=$($Matches[1])***" }
+    if ($Url -match '#(.+)$' -and @('list', 'grid') -notcontains $Matches[1]) { $safe += '/' + [Uri]::UnescapeDataString($Matches[1]) }
     $safe
 }
 
@@ -1625,7 +1644,7 @@ function Get-CurlSecurityOption {
 
 function Invoke-Curl {
     # Runs curl. If the server asks for credentials or rejects them, requests them and tries again.
-    # PublicServer: the server belongs to someone else (Internxt). It never gets the configured account, none is requested, and the certificates of
+    # PublicServer: the server belongs to someone else (Internxt, Google Drive). It never gets the configured account, none is requested, and the certificates of
     # ServerCertificatePath, which are those of the own servers, are not used to check it.
     param([Parameter(Mandatory = $true)] [string]$Url, [string[]]$Option = @(), [switch]$ShowProgress, [string]$SampleFile = '', [string]$HeaderFile = '', [long]$SampleByte = 5, [switch]$PublicServer)
     $server = ([Uri]$Url).Host
@@ -1725,20 +1744,20 @@ function Wait-CurlSample {
 
 function Test-UrlImage {
     # Requests only the first bytes: checks access, credentials, and that it is a WIM. Returns the size (0 = unknown).
-    # InternxtLink: result of Get-InternxtLink, to decrypt them.
-    param([string]$Url, [psobject]$InternxtLink)
+    # ShareLink: result of Get-ShareLink. The server is public, and with Internxt they have to be decrypted.
+    param([string]$Url, [psobject]$ShareLink)
     $sample = Join-Path $env:TEMP ('s-{0}.bin' -f [Guid]::NewGuid().ToString('N'))
     $header = "$sample.txt"
     try {
         # limit-rate keeps the sample small if the server ignores the range and sends the whole file.
-        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -PublicServer:([bool]$InternxtLink) -Option @(
+        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -PublicServer:([bool]$ShareLink) -Option @(
             'silent', 'show-error', 'no-buffer', 'range = 0-255', 'limit-rate = 1M', "max-time = $ImageCheckTimeoutSec",
             "output = `"$($sample -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
         # 28 = timed out: normal if the range was ignored, as long as the WIM header arrived.
         if (@(0, 28) -notcontains $result.ExitCode -or -not (Test-Path -LiteralPath $sample)) {
             Stop-Install -Code 10008 -Message "curl exited with code $($result.ExitCode): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')"
         }
-        if ($InternxtLink) { Unprotect-InternxtFile -Path $sample -Key $InternxtLink.Key -Index $InternxtLink.Index }
+        if ($ShareLink -and $ShareLink.Key) { Unprotect-InternxtFile -Path $sample -Key $ShareLink.Key -Index $ShareLink.Index }
         if (-not (Test-WimHeader -Path $sample)) { Stop-Install -Code 10010 -Message 'The URL does not return a WIM or ESD.' }
         $text = if (Test-Path -LiteralPath $header) { Get-Content -LiteralPath $header -Raw } else { '' }
         $total = [regex]::Matches($text, '(?im)^content-range:\s*bytes\s+\d+-\d+/(\d+)')
@@ -1854,9 +1873,9 @@ function Select-ImageFile {
 
 function Resolve-UrlImage {
     # Images at a web address: Name, Location, and Size. Listed: it comes from the list of a folder, and the file itself has not been checked yet.
-    # ImageCheckTimeoutSec covers all the requests together, except with Internxt.
+    # ImageCheckTimeoutSec covers all the requests together, except with a share link.
     param([string]$Url)
-    if (Test-InternxtUrl -Url $Url) { return Resolve-InternxtImage -Url $Url }
+    if (Get-ShareService -Url $Url) { return Resolve-ShareImage -Url $Url }
     $limit = $ImageCheckTimeoutSec
     $watch = $script:CheckWatch = [Diagnostics.Stopwatch]::StartNew()
     $isFolder = Test-UrlFolder -Url $Url
@@ -2060,10 +2079,14 @@ function Get-UrlText {
 function Get-SignatureLocation {
     # Where the signature file of an image is: ImageSignaturePath (file or folder) or, if it is empty, next to the image.
     param([string]$Name, [string]$ImageLocation)
-    if (Test-InternxtUrl -Url $ImageSignaturePath) { Stop-Install -Code 10002 -Message 'ImageSignaturePath cannot be an Internxt link' }
-    # An Internxt link has nothing next to it: the signature is looked for next to the script.
-    if (-not $ImageSignaturePath -and (Test-InternxtUrl -Url $ImageLocation)) { return "$Name.sig.json" }
     $target = if ($ImageSignaturePath) { $ImageSignaturePath } else { $ImageLocation }
+    if (Get-ShareService -Url $target) {
+        $share = Get-ShareData -Url $target
+        if ($share.Kind -eq 'folder' -and -not ($ImageSignaturePath -and $share.File)) { return "$($target -replace '#.*$', '')#$([Uri]::EscapeDataString("$Name.sig.json"))" }
+        # A link to a file: it is the signature itself or, if it is the image, it has nothing next to it. Then the signature goes next to the script.
+        if ($ImageSignaturePath) { return $target }
+        return "$Name.sig.json"
+    }
     if ($target -match '^https?://') {
         $address = New-Object UriBuilder($target)
         if (-not $ImageSignaturePath) { $address.Path += '.sig.json' }
@@ -2080,6 +2103,13 @@ function Get-SignatureText {
     # Contents of the signature file. Empty if there is none.
     param([string]$Name, [string]$ImageLocation)
     $location = Get-SignatureLocation -Name $Name -ImageLocation $ImageLocation
+    $problem = $null
+    if (Get-ShareService -Url $location) {
+        Write-InstallLog -Message "Looking for the signature: $(Get-SafeUrl -Url $location)"
+        try { $text = Get-ShareText -Url $location } catch { if ($ImageSignaturePath) { throw }; $text = ''; $problem = $_; $script:ExitCode = 0 }
+        if ($text -or $ImageSignaturePath) { return $text }
+        $location = "$Name.sig.json"   # Next to the script
+    }
     if ($location -match '^https?://') { return (Get-UrlText -Url $location) }
     if ($location -match '^\\\\') {
         Connect-ImageShare -Path $location
@@ -2090,7 +2120,7 @@ function Get-SignatureText {
         $candidates = @(Get-UnattendCandidate -Path $location -ScriptDirectory $PSScriptRoot -MediaLetter $letters)
     }
     $file = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
-    if ($file) { [IO.File]::ReadAllText($file) } else { '' }
+    if ($file) { [IO.File]::ReadAllText($file) } elseif ($problem) { throw $problem } else { '' }
 }
 
 function Resolve-ImageTrust {
@@ -2100,7 +2130,10 @@ function Resolve-ImageTrust {
     $byHash = New-Object psobject -Property @{ Hash = @($ImageHash | Where-Object { $_ }); Algorithm = $ImageHashAlgorithm; Signed = $false }
     if ($SignatureMode -eq 'Off' -or ($SignatureMode -eq 'Auto' -and $script:TrustedKey.Count -eq 0)) { return $byHash }
 
-    $text = ''; $problem = 'there is no signature file'
+    $shared = Get-ShareService -Url $ImageLocation
+    $place = if ($ImageSignaturePath) { 'in ImageSignaturePath' } elseif (-not $shared) { 'next to the image' }
+    elseif ((Get-ShareData -Url $ImageLocation).Kind -eq 'folder') { "in the $shared folder or next to the script" } else { "next to the script (the $shared link is to one file: share its folder to keep both together)" }
+    $text = ''; $problem = "there is no signature file, $Name.sig.json, $place"
     try { $text = [string](Get-SignatureText -Name $Name -ImageLocation $ImageLocation) } catch { $problem = $_.Exception.Message; $script:ExitCode = 0 }
     if (-not $text) {
         if ($SignatureMode -eq 'Required' -or $byHash.Hash.Count -eq 0) { Stop-Install -Code 10020 -Message "$Name cannot be trusted: $problem" }
@@ -2241,11 +2274,11 @@ function Get-SourceImage {
         try {
             if ($script:LocalSource -contains $item.Type) { $file = $item.Location }
             elseif ($item.Type -eq 'Url') {
-                $internxt = Test-InternxtUrl -Url $item.Location
-                $fileName = if ($internxt) { $item.Name } else { Get-SafeUrl -Url $item.Location }
+                $shared = Get-ShareService -Url $item.Location
+                $fileName = if ($shared) { $item.Name } else { Get-SafeUrl -Url $item.Location }
                 $extension = if ($fileName -match '\.esd$') { 'esd' } else { 'wim' }
                 $file = $download = "$Directory\url.$extension"
-                if ($internxt) { Save-InternxtImage -Url $item.Location -Destination $download } else { Save-UrlImage -Url $item.Location -Destination $download }
+                if ($shared) { Save-ShareImage -Url $item.Location -Destination $download } else { Save-UrlImage -Url $item.Location -Destination $download }
             } else { $file = $download = Save-SmbImage -Path $item.Location -Destination $Directory }
             if (-not $item.Verified) { Assert-ImageHash -Path $file -Trust $item.Trust }
             if ($script:LocalSource -notcontains $item.Type) { $item.Detail = Get-ImageDetail -Path $file -Chosen $item.Detail }
@@ -2393,11 +2426,13 @@ function Get-InternxtFolderFile {
 
 function Get-InternxtLink {
     # Name, size, temporary address, and decryption data of a shared file. The address expires: a new one is requested for each download attempt.
-    param([string]$Url)
+    # Optional: returns nothing if the folder does not have that file.
+    param([string]$Url, [switch]$Optional)
     $share = Get-InternxtShare -Url $Url
     if ($share.Kind -eq 'folder') {
         if (-not $share.File) { Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is a folder, and one of its files was expected" }
         $file = @(Get-InternxtFolderFile -Share $share | Where-Object { $_.Name -eq $share.File }) | Select-Object -First 1
+        if (-not $file -and $Optional) { return }
         if (-not $file) { Stop-Install -Code 10008 -Message "$($share.File) is not in the Internxt folder" }
     } else {
         $meta = Get-InternxtMeta -Share $share
@@ -2471,34 +2506,196 @@ function Unprotect-InternxtFile {
         $aes.Dispose()
     }
 }
+#endregion
 
-function Resolve-InternxtImage {
-    # Images behind an Internxt link: Name, Location, and Size. With a file, its first bytes are downloaded and decrypted, so a wrong key or link never
+#region Google Drive
+# A share link opens a web page, not the file. The files are requested from GoogleDriveDownloadUrl with their identifier, and a folder is listed with the
+# page that Drive offers to embed it in other sites. No account is used: the link has to be shared with "Anyone with the link".
+function Test-DriveUrl {
+    # $true for the links of Google Drive, to files and to folders.
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if (@(([Uri]$GoogleDriveUrl).Host, ([Uri]$GoogleDriveDownloadUrl).Host, 'docs.google.com') -notcontains $uri.Host) { return $false }
+    $uri.Scheme -match '^https?$' -and $uri.AbsolutePath -match '^/(a/[^/]+/)?(file|drive|open|uc|download|folderview|embeddedfolderview)(/|$)'
+}
+
+function Get-DriveShare {
+    # Kind (file or folder), identifier, and resource key (only in some old links) of a link. File: name after #, in a link to a folder.
+    param([string]$Url)
+    $address = $Url -replace '#.*$', ''
+    if ($address -match '/folders/([\w-]{10,})') { $kind = 'folder'; $id = $Matches[1] }
+    elseif ($address -match '/file/(?:u/\d+/)?d/([\w-]{10,})') { $kind = 'file'; $id = $Matches[1] }
+    elseif ($address -match '^[^?]*?/(\w+)/?\?(?:.*&)?id=([\w-]{10,})') { $kind = if ($Matches[1] -like '*folderview') { 'folder' } else { 'file' }; $id = $Matches[2] }
+    else { Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is not a complete Google Drive link (https://drive.google.com/file/d/<id>/view or https://drive.google.com/drive/folders/<id>)" }
+    $key = if ($address -match '[?&]resourcekey=([\w-]+)') { $Matches[1] } else { '' }
+    $file = if ($kind -eq 'folder' -and $Url -match '#(.+)$' -and @('list', 'grid') -notcontains $Matches[1]) { [Uri]::UnescapeDataString($Matches[1]) } else { '' }
+    New-Object psobject -Property @{ Kind = $kind; Id = $id; ResourceKey = $key; File = $file }
+}
+
+function Get-DriveAddress {
+    # Adds the identifier and, if there is one, the resource key.
+    param([string]$Address, [psobject]$Item, [string]$Query = '')
+    $key = if ($Item.ResourceKey) { "&resourcekey=$($Item.ResourceKey)" } else { '' }
+    "${Address}?id=$($Item.Id)$Query$key"
+}
+
+function Get-DriveAnswer {
+    # Answer of Google Drive: Status, Header, Text, and Address (after the redirects). With an error status, Text is the page that explains it.
+    # First: only the first bytes are requested, for a file. A web page is sent whole anyway.
+    param([string]$Url, [switch]$First)
+    $page = Join-Path $env:TEMP ('g-{0}.htm' -f [Guid]::NewGuid().ToString('N'))
+    $headerFile = "$page.txt"
+    try {
+        $result = Invoke-Curl -Url $Url -SampleFile $page -HeaderFile $headerFile -SampleByte ([long]::MaxValue) -PublicServer -Option @(
+            $(if ($First) { 'range = 0-255'; 'limit-rate = 1M' }), 'silent', 'no-fail', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 5000000',
+            "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($headerFile -replace '\\', '/')`"")
+        $status = Get-HttpStatus -HeaderFile $headerFile
+        if ($status -eq 0) { Stop-Install -Code 10008 -Message "Google Drive did not answer (curl $($result.ExitCode)): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')" }
+        # Only the headers of the last answer: a redirect has its own.
+        $header = @([IO.File]::ReadAllText($headerFile) -split '(?m)^(?=HTTP/)' | Where-Object { $_.Trim() })[-1]
+        $text = if ([IO.File]::Exists($page)) { [IO.File]::ReadAllText($page) } else { '' }
+        New-Object psobject -Property @{ Status = $status; Header = $header; Text = $text; Address = (Get-FinalUrl -Url $Url -HeaderFile $headerFile) }
+    } finally { Remove-Item -LiteralPath $page, $headerFile -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Invoke-DriveFailure {
+    # Stops with the reason why Google Drive did not give what was requested.
+    param([psobject]$Answer, [string]$Wanted)
+    $share = 'Check that it still exists and is shared with "Anyone with the link"'
+    if ($Answer.Address.Host -eq 'accounts.google.com' -or (@(401, 403, 404) -contains $Answer.Status -and $Answer.Text -notmatch 'uc-error-subcaption">')) {
+        Stop-Install -Code 10008 -Message "Google Drive did not give the $Wanted (HTTP $($Answer.Status)). $share"
+    }
+    $reason = if ($Answer.Text -match '(?s)uc-error-subcaption">(.*?)</p>') { ([Net.WebUtility]::HtmlDecode(($Matches[1] -replace '<[^>]+>', ' ')) -replace '\s+', ' ').Trim() } else { '' }
+    if ($reason) { Stop-Install -Code 10008 -Message "Google Drive did not give the ${Wanted}: $reason" }
+    Stop-Install -Code 10008 -Message "Google Drive did not give the $Wanted (HTTP $($Answer.Status)): the answer is a web page. $share"
+}
+
+function Get-DriveFolderFile {
+    # Files of a shared folder: Id, ResourceKey, Name, and Size, which the list does not have (0). Subfolders and Google documents are not included.
+    param([psobject]$Share)
+    $answer = Get-DriveAnswer -Url (Get-DriveAddress -Address "$($GoogleDriveUrl.TrimEnd('/'))/embeddedfolderview" -Item $Share)
+    if (@(200, 206) -notcontains $answer.Status -or $answer.Address.Host -eq 'accounts.google.com') { Invoke-DriveFailure -Answer $answer -Wanted 'list of the folder' }
+    foreach ($match in [regex]::Matches($answer.Text, '(?is)<a\b[^>]*?\bhref\s*=\s*"([^"]+)"[^>]*>(.*?)</a>')) {
+        $target = [Net.WebUtility]::HtmlDecode($match.Groups[1].Value)
+        if ($target -notmatch '/file/(?:u/\d+/)?d/([\w-]{10,})') { continue }
+        $id = $Matches[1]
+        $key = if ($target -match '[?&]resourcekey=([\w-]+)') { $Matches[1] } else { '' }
+        $name = [Net.WebUtility]::HtmlDecode(($match.Groups[2].Value -replace '<[^>]*>', '')).Trim() -replace '[\x00-\x1F\x7F\\/:*?"<>|]', ''
+        if ($name) { New-Object psobject -Property @{ Id = $id; ResourceKey = $key; Name = $name; Size = [long]0 } }
+    }
+}
+
+function Get-DriveLink {
+    # Name, size, and address of a shared file. Key and Index are empty: it is not encrypted.
+    # Optional: returns nothing if the folder does not have that file.
+    param([string]$Url, [switch]$Optional)
+    $share = Get-DriveShare -Url $Url
+    $file = $share
+    if ($share.Kind -eq 'folder') {
+        if (-not $share.File) { Stop-Install -Code 10002 -Message "$(Get-SafeUrl -Url $Url) is a folder, and one of its files was expected" }
+        $found = @(Get-DriveFolderFile -Share $share | Where-Object { $_.Name -eq $share.File })
+        if ($found.Count -eq 0 -and $Optional) { return }
+        if ($found.Count -eq 0) { Stop-Install -Code 10008 -Message "$($share.File) is not in the Google Drive folder" }
+        # Drive allows it. Choosing one of them could install the wrong image.
+        if ($found.Count -gt 1) { Stop-Install -Code 10008 -Message "the Google Drive folder has $($found.Count) files named $($share.File). Delete or rename the others" }
+        $file = $found[0]
+    }
+    # confirm=t: a file over 100 MB is not scanned for viruses, and without it Google answers with a page that asks for confirmation.
+    $address = Get-DriveAddress -Address $GoogleDriveDownloadUrl -Item $file -Query '&export=download&confirm=t'
+    foreach ($try in 1, 2) {
+        $answer = Get-DriveAnswer -Url $address -First
+        if (@(200, 206) -contains $answer.Status -and $answer.Header -match '(?im)^content-disposition:\s*attachment') { break }
+        # The page can still ask for confirmation. Its form has the address, and it must be of the same server.
+        $form = [regex]::Match($answer.Text, '(?is)<form\b[^>]*\bid="download-form".*?</form>').Value
+        $action = [Net.WebUtility]::HtmlDecode([regex]::Match($form, '(?i)\baction="([^"]+)"').Groups[1].Value)
+        $next = $null
+        if ($try -eq 2 -or -not [Uri]::TryCreate($action, [UriKind]::Absolute, [ref]$next) -or $next.Host -ne ([Uri]$GoogleDriveDownloadUrl).Host) { Invoke-DriveFailure -Answer $answer -Wanted 'file' }
+        $field = @(foreach ($tag in [regex]::Matches($form, '(?i)<input\b[^>]*\btype="hidden"[^>]*>')) {
+                $name = [regex]::Match($tag.Value, '(?i)\bname="([^"]*)"').Groups[1].Value; $value = [regex]::Match($tag.Value, '(?i)\bvalue="([^"]*)"').Groups[1].Value
+                '{0}={1}' -f [Uri]::EscapeDataString([Net.WebUtility]::HtmlDecode($name)), [Uri]::EscapeDataString([Net.WebUtility]::HtmlDecode($value))
+            }) -join '&'
+        $address = "$($next.GetLeftPart([UriPartial]::Path))?$field"
+    }
+    $size = [regex]::Match($answer.Header, '(?im)^content-range:\s*bytes\s+\d+-\d+/(\d+)').Groups[1].Value
+    if (-not $size -and $answer.Status -eq 200) { $size = [regex]::Match($answer.Header, '(?im)^content-length:\s*(\d+)').Groups[1].Value }
+    if ([long]"0$size" -le 0) { Stop-Install -Code 10008 -Message 'Google Drive did not give the size of the file' }
+    $name = if ($share.Kind -eq 'folder') { $file.Name }
+    elseif ($answer.Header -match "(?im)^content-disposition:.*?filename\*=UTF-8''([^;\r\n]+)") { [Uri]::UnescapeDataString($Matches[1].Trim()) }
+    elseif ($answer.Header -match '(?im)^content-disposition:.*?filename="([^"]+)"') { $Matches[1] } else { '' }
+    New-Object psobject -Property @{ Name = ($name -replace '[\x00-\x1F\x7F\\/:*?"<>|]', ''); Size = [long]$size; Url = $address; Key = ''; Index = '' }
+}
+#endregion
+
+#region Share links (Internxt and Google Drive)
+# What follows is the same for both. In this script, # and a name after a link to a folder mean one file of the folder.
+function Get-ShareService {
+    # Service of a share link, or nothing if it is any other address or path.
+    param([string]$Url)
+    if (Test-InternxtUrl -Url $Url) { 'Internxt' } elseif (Test-DriveUrl -Url $Url) { 'Google Drive' }
+}
+
+function Get-ShareData {
+    # Kind (file or folder), and File: name after #.
+    param([string]$Url)
+    if (Test-InternxtUrl -Url $Url) { Get-InternxtShare -Url $Url } else { Get-DriveShare -Url $Url }
+}
+
+function Get-ShareLink {
+    # Name, Size, Url (the real address), Key, and Index (only with encrypted files). Optional: returns nothing if the folder does not have that file.
+    param([string]$Url, [switch]$Optional)
+    if (Test-InternxtUrl -Url $Url) { Get-InternxtLink -Url $Url -Optional:$Optional } else { Get-DriveLink -Url $Url -Optional:$Optional }
+}
+
+function Resolve-ShareImage {
+    # Images behind a share link: Name, Location, and Size. With a file, its first bytes are downloaded (and decrypted), so a wrong key or link never
     # costs a format. A folder is only listed: the location of each image is the link of the folder, # and its name.
     param([string]$Url)
-    $share = Get-InternxtShare -Url $Url
+    $service = Get-ShareService -Url $Url
+    $share = Get-ShareData -Url $Url
     if ($share.Kind -eq 'folder' -and -not $share.File) {
-        $base = $Url -replace '[?#].*$', ''
-        $files = @(Get-InternxtFolderFile -Share $share | Where-Object { $_.Name -match '\.(wim|esd)$' } | ForEach-Object {
+        $base = $Url -replace '#.*$', ''
+        $all = @(if ($service -eq 'Internxt') { Get-InternxtFolderFile -Share $share } else { Get-DriveFolderFile -Share $share })
+        $files = @($all | Where-Object { $_.Name -match '\.(wim|esd)$' } | ForEach-Object {
                 New-Object psobject -Property @{ Name = $_.Name; Location = "$base#$([Uri]::EscapeDataString($_.Name))"; Size = $_.Size; Listed = $true }
             })
         return Select-FolderImage -File $files -Origin (Get-SafeUrl -Url $Url)
     }
-    $link = Get-InternxtLink -Url $Url
-    Write-InstallLog -Message ('Internxt file: {0} ({1:N1} GB)' -f $link.Name, ($link.Size / 1GB))
-    $size = Test-UrlImage -Url $link.Url -InternxtLink $link
-    if ($size -gt 0 -and $size -ne $link.Size) { Stop-Install -Code 10008 -Message "the stored file has $size bytes, and Internxt reports $($link.Size)" }
+    $link = Get-ShareLink -Url $Url
+    Write-InstallLog -Message ('{0} file: {1} ({2:N1} GB)' -f $service, $link.Name, ($link.Size / 1GB))
+    $size = Test-UrlImage -Url $link.Url -ShareLink $link
+    if ($size -gt 0 -and $size -ne $link.Size) { Stop-Install -Code 10008 -Message "the stored file has $size bytes, and $service reports $($link.Size)" }
     New-Object psobject -Property @{ Name = $link.Name; Location = $Url; Size = $link.Size; Listed = $false }
 }
 
-function Save-InternxtImage {
-    # Downloads and decrypts. Each retry gets a new temporary address and resumes the download from where it stopped.
+function Get-ShareText {
+    # Contents of a small text file behind a share link. Empty if the shared folder does not have it.
+    param([string]$Url)
+    $link = Get-ShareLink -Url $Url -Optional
+    if (-not $link) { return '' }
+    if ($link.Size -gt 1MB) { Stop-Install -Code 10008 -Message "$($link.Name) is too large to be a signature" }
+    $page = Join-Path $env:TEMP ('t-{0}.txt' -f [Guid]::NewGuid().ToString('N'))
+    $header = "$page.hdr"
+    try {
+        $result = Invoke-Curl -Url $link.Url -SampleFile $page -HeaderFile $header -SampleByte ([long]::MaxValue) -PublicServer -Option @(
+            'silent', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 1000000',
+            "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
+        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $page)) { Stop-Install -Code 10008 -Message "$($link.Name) could not be downloaded (curl $($result.ExitCode))" }
+        if ($link.Key) { Unprotect-InternxtFile -Path $page -Key $link.Key -Index $link.Index }
+        [IO.File]::ReadAllText($page)
+    } finally { Remove-Item -LiteralPath $page, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
+}
+
+function Save-ShareImage {
+    # Downloads and, if it is encrypted, decrypts. Each retry gets a new address and resumes the download from where it stopped.
     param([string]$Url, [string]$Destination)
+    # A file from an earlier run could be already decrypted, or be another image: only what this run downloads is resumed.
+    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
     for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
         if ($attempt -gt 1) { Start-Sleep -Seconds 5 }
         Write-InstallLog -Message "Downloading $(Get-SafeUrl -Url $Url) (attempt $attempt of $DownloadRetry)"
         # This loop already has its own attempts: those of Invoke-Curl would multiply them. The value is changed only inside this block.
-        try { $link = & { Set-Variable -Name DownloadRetry -Value 1; Get-InternxtLink -Url $Url } }
+        try { $link = & { Set-Variable -Name DownloadRetry -Value 1; Get-ShareLink -Url $Url } }
         catch { $script:ExitCode = 0; Write-InstallLog -Level WARN -Message $_.Exception.Message; continue }
         $have = if ([IO.File]::Exists($Destination)) { (New-Object IO.FileInfo($Destination)).Length } else { [long]0 }
         if ($have -lt $link.Size) {
@@ -2511,8 +2708,10 @@ function Save-InternxtImage {
             if ($code -eq 0 -and $have -lt $link.Size) { Write-InstallLog -Level WARN -Message "The download is incomplete: $have of $($link.Size) bytes." }
         }
         if ($have -eq $link.Size) {
-            Write-InstallLog -Message 'Decrypting the image. This may take several minutes...'
-            Unprotect-InternxtFile -Path $Destination -Key $link.Key -Index $link.Index
+            if ($link.Key) {
+                Write-InstallLog -Message 'Decrypting the image. This may take several minutes...'
+                Unprotect-InternxtFile -Path $Destination -Key $link.Key -Index $link.Index
+            }
             return
         }
         if ($have -gt $link.Size) {

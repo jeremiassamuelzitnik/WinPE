@@ -7,8 +7,8 @@
   "_ImageSourceOrder": "Order in which the image is looked for: Media, Url, Smb. A source that is not listed is not used. The network is set up only when Url or Smb is reached.",
   "ImageSourceOrder": ["Media", "Url", "Smb"],
 
-  "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each one accepts one place or a list, and each place can be a .wim/.esd file or a folder (subfolders are not searched). A web folder ends in / and needs directory listing enabled. ImageUrl also accepts share links of Internxt, to a file or to a folder. If a source has several images, it asks which one to use; with Format or WindowsOld there must be only one.",
-  "_ImageExamples": "/images | https://server/images/ | //server/share/images | https://drive.internxt.com/sh/file/<id>/<code> | https://drive.internxt.com/sh/folder/<id>/<code>",
+  "_Image": "ImagePath (media), ImageUrl, ImageSmbPath. Empty = do not use. Each one accepts one place or a list, and each place can be a .wim/.esd file or a folder (subfolders are not searched). A web folder ends in / and needs directory listing enabled. ImageUrl also accepts share links of Internxt and Google Drive, to a file or to a folder. If a source has several images, it asks which one to use; with Format or WindowsOld there must be only one.",
+  "_ImageExamples": "/images | https://server/images/ | //server/share/images | https://drive.internxt.com/sh/file/<id>/<code> | https://drive.internxt.com/sh/folder/<id>/<code> | https://drive.google.com/file/d/<id>/view | https://drive.google.com/drive/folders/<id>",
   "_ImageListExample": "[\"https://server/win10.wim\", \"https://server/images/\", \"https://drive.internxt.com/sh/folder/<id>/<code>\"]",
   "ImagePath": "/sources/install.wim",
   "ImageUrl": "",
@@ -23,7 +23,7 @@
 
   "_SignatureMode": "Auto = if there are public keys (*.pub.json) next to the script, require a valid signature or a matching ImageHash | Required = only a valid signature | Off = ignore signatures",
   "SignatureMode": "Auto",
-  "_ImageSignaturePath": "Signature file or folder: https://server/signatures/ | //server/share/signatures | /signatures (media). Empty = next to the image (install.wim.sig.json) or, with an Internxt link, next to the script.",
+  "_ImageSignaturePath": "Signature file or folder: https://server/signatures/ | //server/share/signatures | /signatures (media). It can also be a share link of Internxt or Google Drive. Empty = next to the image (install.wim.sig.json). With an image of Internxt or Google Drive: in the same shared folder and, if it is not there, next to the script.",
   "ImageSignaturePath": "",
 
   "_Edition": "Index or name, as shown by Get-WindowsImage. Required in unattended mode if the image has several editions or comes from a URL.",
@@ -33,7 +33,7 @@
   "_RequireSecureConnection": "true = only HTTPS with a valid certificate, and encrypted SMB | false = also accept http://, HTTPS without checking the certificate, and SMB without encryption",
   "RequireSecureConnection": true,
 
-  "_ServerCertificatePath": "Certificate file, or folder with certificates (.cer, .crt, .pem, .der), of the root CA of the server, or of the server itself if it is self-signed. Never private keys. Name only = next to the script; with a leading / = on the media. No files = use the roots included in WinPE. Not used with Internxt, which has a public certificate.",
+  "_ServerCertificatePath": "Certificate file, or folder with certificates (.cer, .crt, .pem, .der), of the root CA of the server, or of the server itself if it is self-signed. Never private keys. Name only = next to the script; with a leading / = on the media. No files = use the roots included in WinPE. Not used with Internxt or Google Drive, which have public certificates.",
   "ServerCertificatePath": "certs",
 
   "_SmbTransport": "Tcp = normal SMB, port 445 | Quic = SMB over QUIC, UDP port 443, with a server certificate (WinPE based on Windows 11)",

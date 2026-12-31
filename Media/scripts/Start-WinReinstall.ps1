@@ -28,7 +28,7 @@
     If anything does not match in WinPE, the installation stops without modifying the disk.
 
     Requirements: Windows 10/11 x64 with UEFI, Windows PowerShell 5.1, and a WinPE built with New-CustomWinPE.ps1.
-    Version     : 2.1.0 (2026-12-30)
+    Version     : 2.2.0 (2026-12-31)
     Author      : <fill in>
 
     Exit codes: the same as Win-Install.ps1. The most common here:
@@ -311,13 +311,13 @@ function Resolve-FolderImage {
 #region Image on a web server
 function Get-UrlRange {
     # Part of a remote file. Nothing if the server does not send exactly that part; RangeProblem says why.
-    # InternxtLink: result of Get-InternxtLink, to decrypt that part.
-    param([string]$Url, [long]$Offset, [int]$Length, [psobject]$InternxtLink)
+    # ShareLink: result of Get-ShareLink. The server is public, and with Internxt that part has to be decrypted.
+    param([string]$Url, [long]$Offset, [int]$Length, [psobject]$ShareLink)
     $script:RangeProblem = ''
     $sample = Join-Path $env:TEMP ('r-{0}.bin' -f [Guid]::NewGuid().ToString('N'))
     $header = "$sample.txt"
     try {
-        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -SampleByte $Length -PublicServer:([bool]$InternxtLink) -Option @(
+        $result = Invoke-Curl -Url $Url -SampleFile $sample -HeaderFile $header -SampleByte $Length -PublicServer:([bool]$ShareLink) -Option @(
             'silent', 'no-buffer', 'limit-rate = 1M', "range = $Offset-$($Offset + $Length - 1)", "max-time = $ImageCheckTimeoutSec",
             "output = `"$($sample -replace '\\', '/')`"", "dump-header = `"$($header -replace '\\', '/')`"")
         $status = Get-HttpStatus -HeaderFile $header
@@ -327,7 +327,7 @@ function Get-UrlRange {
         elseif ($status -ne 206) { $script:RangeProblem = "the web server answered with HTTP status $status instead of 206" }
         elseif ($size -ne $Length) { $script:RangeProblem = "the web server sent $size bytes instead of $Length" }
         if ($script:RangeProblem) { return }
-        if ($InternxtLink) { Unprotect-InternxtFile -Path $sample -Key $InternxtLink.Key -Index $InternxtLink.Index -Offset $Offset }
+        if ($ShareLink -and $ShareLink.Key) { Unprotect-InternxtFile -Path $sample -Key $ShareLink.Key -Index $ShareLink.Index -Offset $Offset }
         , [IO.File]::ReadAllBytes($sample)
     } finally { Remove-Item -LiteralPath $sample, $header -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false }
 }
@@ -348,19 +348,19 @@ function ConvertFrom-WimXml {
 
 function Get-UrlImageEdition {
     # The header of a WIM or ESD (208 bytes) says where the list of editions is: only those two parts are downloaded.
-    # An Internxt link has to be changed for the address of the encrypted file.
+    # A share link (Internxt, Google Drive) has to be changed for the address of the file.
     param([string]$Url)
     $link = $null
-    if (Test-InternxtUrl -Url $Url) {
-        try { $link = Get-InternxtLink -Url $Url; $Url = $link.Url }
+    if (Get-ShareService -Url $Url) {
+        try { $link = Get-ShareLink -Url $Url; $Url = $link.Url }
         catch { $script:ExitCode = 0; $script:RangeProblem = $_.Exception.Message; return }
     }
-    $header = Get-UrlRange -Url $Url -Offset 0 -Length 208 -InternxtLink $link
+    $header = Get-UrlRange -Url $Url -Offset 0 -Length 208 -ShareLink $link
     if (-not $header) { return }
     $length = [BitConverter]::ToInt64($header, 72) -band 0xFFFFFFFFFFFFFF   # 7 bytes of size and 1 of flags
     $offset = [BitConverter]::ToInt64($header, 80)
     if ($length -le 0 -or $length -gt 20MB -or $offset -le 0) { $script:RangeProblem = 'the header of the image does not say where the list is'; return }
-    $bytes = Get-UrlRange -Url $Url -Offset $offset -Length ([int]$length) -InternxtLink $link
+    $bytes = Get-UrlRange -Url $Url -Offset $offset -Length ([int]$length) -ShareLink $link
     if (-not $bytes) { return }
     try { ConvertFrom-WimXml -Text ([Text.Encoding]::Unicode.GetString($bytes)) }
     catch { $script:RangeProblem = "the list inside the image cannot be read: $($_.Exception.Message)" }
