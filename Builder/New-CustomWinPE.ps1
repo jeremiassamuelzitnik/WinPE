@@ -32,7 +32,7 @@
 
     Requirements: Windows 10/11 or Server x64, elevated PowerShell 5.1 or 7, Windows ADK + WinPE add-on
                   (or -InstallAdk), outbound HTTPS/HTTP access to Microsoft, Dell, and Intel.
-    Version     : 2.2.0 (2026-12-31)
+    Version     : 2.2.1 (2027-01-01)
     Author      : <fill in>
 
     Exit codes:
@@ -265,6 +265,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:ExitCode = 0
 $script:LogFile = $null
+$script:LogEncoding = New-Object Text.UTF8Encoding($PSVersionTable.PSVersion.Major -lt 6)   # With a byte order mark only in 5.1, as Add-Content does
 $script:DismExe = $null
 $script:DismLog = $null
 $script:ScratchDir = $null
@@ -566,7 +567,7 @@ function Write-BuildLog {
         [ValidateSet('INFO', 'WARN', 'ERROR', 'DEBUG')] [string]$Level = 'INFO'
     )
     $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 -WhatIf:$false -Confirm:$false }
+    if ($script:LogFile) { [IO.File]::AppendAllText($script:LogFile, $line + [Environment]::NewLine, $script:LogEncoding) }
     if ($Console -and $Level -ne 'DEBUG') {
         $color = switch ($Level) { 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { 'Gray' } }
         Write-Host $line -ForegroundColor $color
@@ -704,7 +705,7 @@ function Get-HashAlgorithmName {
 function Assert-FileHash {
     param([string]$Path, [string]$Expected)
     $algorithm = Get-HashAlgorithmName -Hash $Expected
-    $actual = (Get-FileHash -LiteralPath $Path -Algorithm $algorithm).Hash
+    $actual = Get-HashText -Path $Path -Algorithm $algorithm
     if ($actual -ne $Expected) {
         Stop-Build -Code 10009 -Message "$algorithm hash mismatch in $(Split-Path -Path $Path -Leaf). Expected: $Expected. Actual: $actual"
     }
@@ -718,7 +719,7 @@ function Assert-FileSignature {
     if ($signature.Status -ne 'Valid' -or $subject -notmatch $SignerPattern) {
         Stop-Build -Code 10009 -Message "Invalid signature on $(Split-Path -Path $Path -Leaf): $($signature.Status), $subject"
     }
-    $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $sha256 = Get-HashText -Path $Path -Algorithm SHA256
     Write-BuildLog -Message "Signature verified: $(Split-Path -Path $Path -Leaf) | SHA256 $sha256"
 }
 
@@ -758,6 +759,35 @@ function Copy-FileToImage {
 }
 #endregion
 
+#region File hash (this block is identical in Win-Install.ps1, New-CustomWinPE.ps1, and Manage-ImageSigning.ps1)
+function Get-HashText {
+    # The same text as the Hash property of Get-FileHash, but faster with large files: it reads 1 MB at a time, and the next part is read while the
+    # previous one is hashed. In Windows PowerShell 5.1 it uses the cryptography of Windows (CNG). Path must be a full path.
+    param([Parameter(Mandatory = $true)] [string]$Path, [string]$Algorithm = 'SHA256')
+    $size = 1MB
+    $type = if ($PSVersionTable.PSVersion.Major -lt 6) { "System.Security.Cryptography.${Algorithm}Cng" -as [type] } else { $null }
+    $hasher = if ($type) { [Activator]::CreateInstance($type) } else { [Security.Cryptography.HashAlgorithm]::Create($Algorithm) }   # RIPEMD160 has no CNG class
+    if (-not $hasher) { throw "Hash algorithm not available: $Algorithm" }
+    $stream = $null
+    try {
+        $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, [IO.FileOptions]::SequentialScan)
+        $current = New-Object byte[] $size; $next = New-Object byte[] $size
+        $count = $stream.Read($current, 0, $size)
+        while ($count -gt 0) {
+            $reading = $stream.ReadAsync($next, 0, $size)
+            [void]$hasher.TransformBlock($current, 0, $count, $null, 0)
+            $count = $reading.GetAwaiter().GetResult()
+            $current, $next = $next, $current
+        }
+        [void]$hasher.TransformFinalBlock($current, 0, 0)
+        [BitConverter]::ToString($hasher.Hash).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $hasher.Dispose()
+    }
+}
+#endregion
+
 #region Drivers
 function Get-HardwareIdCoverage {
     # Tells whether a set of INF texts covers a hardware ID, either generically or by vendor (SUBSYS).
@@ -790,7 +820,7 @@ function Get-InfText {
     # Contents of the amd64 INF files in a folder, without comments.
     param([string]$Path)
     foreach ($inf in @(Get-ChildItem -LiteralPath $Path -Filter '*.inf' -Recurse -File -ErrorAction SilentlyContinue)) {
-        $text = Get-Content -LiteralPath $inf.FullName -Raw
+        $text = [IO.File]::ReadAllText($inf.FullName, [Text.Encoding]::Default)   # Without a byte order mark: ANSI in 5.1
         if ($text -and $text -match '(?i)NTamd64') { [regex]::Replace($text, '(?m);.*$', '') }
     }
 }
@@ -879,7 +909,9 @@ function Save-IntelWifiDriver {
     $zip = Join-Path $DownloadDirectory 'IntelWifi.zip'
     Save-RemoteFile -Uri $IntelWifiUrl -Destination $zip
     Assert-FileHash -Path $zip -Expected $IntelWifiHash
-    Expand-Archive -LiteralPath $zip -DestinationPath $Destination -Force
+    # Expand-Archive does the same, but is very slow in Windows PowerShell 5.1. Destination is always a new folder.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Destination)
 }
 
 function Save-CatalogDriver {
@@ -1191,7 +1223,7 @@ function Invoke-IsoBuild {
     if (-not $result.Success) { Stop-Build -Code 10012 -Message "oscdimg exited with code $($result.ExitCode)." }
     $iso = Join-Path $OutputPath $IsoName
     Move-Item -LiteralPath $temporary -Destination $iso -Force
-    $hash = (Get-FileHash -LiteralPath $iso -Algorithm SHA256).Hash
+    $hash = Get-HashText -Path $iso -Algorithm SHA256
     Write-BuildLog -Message "ISO: $iso | SHA256 $hash"
 }
 
@@ -1248,7 +1280,7 @@ $usbRequested = $OutputType -contains 'Usb'
 try {
     New-Item -Path $LogPath -ItemType Directory -Force -WhatIf:$false -Confirm:$false | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $script:LogFile = Join-Path $LogPath "New-CustomWinPE-$stamp.log"
+    $script:LogFile = Join-Path (Resolve-BuildPath -Path $LogPath) "New-CustomWinPE-$stamp.log"   # .NET needs a full path
     $script:DismLog = Join-Path $LogPath "New-CustomWinPE-$stamp-dism.log"
     Write-BuildLog -Message "Started on $env:COMPUTERNAME, PowerShell $($PSVersionTable.PSVersion)"
 

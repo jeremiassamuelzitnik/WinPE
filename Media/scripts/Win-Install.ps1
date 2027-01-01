@@ -55,7 +55,7 @@
     In the JSON file, paths can be written with / instead of \\.
 
     Requirements: x64 WinPE booted in UEFI mode, with WMI, NetFx, PowerShell, StorageWMI, DismCmdlets, and curl.exe.
-    Version     : 2.2.0 (2026-12-31)
+    Version     : 2.2.1 (2027-01-01)
     Author      : <fill in>
 
     Exit codes:
@@ -399,7 +399,7 @@ function Write-InstallLog {
         [ValidateSet('INFO', 'OK', 'WARN', 'ERROR', 'DEBUG')] [string]$Level = 'INFO'
     )
     if ($script:LogFile) {
-        Add-Content -LiteralPath $script:LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message) -Encoding UTF8 -WhatIf:$false -Confirm:$false
+        [IO.File]::AppendAllText($script:LogFile, ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f [DateTime]::Now, $Level, $Message) + [Environment]::NewLine, [Text.Encoding]::UTF8)
     }
     if ($Level -ne 'DEBUG') {
         $color = switch ($Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { 'Gray' } }
@@ -704,6 +704,20 @@ function Copy-ScriptToMemory {
     $letters = @((Get-InstallMedia -ScriptDirectory $scriptDirectory).Letter)
     foreach ($filter in $PublicKeyFilter, '*.sig.json') {
         foreach ($file in @(Get-ChildItem -LiteralPath $scriptDirectory -Filter $filter -File)) { [IO.File]::Copy($file.FullName, (Join-Path $Destination $file.Name), $true) }
+    }
+    # ImageSignaturePath can also be a file or a folder in a subfolder next to the script. Paths with .. are not copied.
+    if ($SignatureMode -ne 'Off' -and $ImageSignaturePath -and $ImageSignaturePath -notmatch '^([\\/]|[A-Za-z]:|https?://)|(^|[\\/])\.\.([\\/]|$)') {
+        $relative = $ImageSignaturePath -replace '/', '\'
+        $source = Join-Path $scriptDirectory $relative
+        $isFolder = [IO.Directory]::Exists($source)
+        $signatures = @(if ($isFolder) { Get-ChildItem -LiteralPath $source -Filter '*.sig.json' -File } elseif ([IO.File]::Exists($source)) { Get-Item -LiteralPath $source })
+        $folder = if ($isFolder) { Join-Path $Destination $relative } else { Split-Path -Path (Join-Path $Destination $relative) -Parent }
+        foreach ($file in $signatures) {
+            [void][IO.Directory]::CreateDirectory($folder)
+            $target = Join-Path $folder $file.Name
+            if ([IO.File]::Exists($target)) { Clear-ReadOnly -Path $target }
+            [IO.File]::Copy($file.FullName, $target, $true)
+        }
     }
     $profiles = @(Get-UnattendCandidate -Path $WifiProfilePath -ScriptDirectory $scriptDirectory -MediaLetter $letters | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
     if ($profiles.Count -gt 0) {
@@ -1487,6 +1501,35 @@ function Request-ServerCredential {
 }
 #endregion
 
+#region File hash (this block is identical in Win-Install.ps1, New-CustomWinPE.ps1, and Manage-ImageSigning.ps1)
+function Get-HashText {
+    # The same text as the Hash property of Get-FileHash, but faster with large files: it reads 1 MB at a time, and the next part is read while the
+    # previous one is hashed. In Windows PowerShell 5.1 it uses the cryptography of Windows (CNG). Path must be a full path.
+    param([Parameter(Mandatory = $true)] [string]$Path, [string]$Algorithm = 'SHA256')
+    $size = 1MB
+    $type = if ($PSVersionTable.PSVersion.Major -lt 6) { "System.Security.Cryptography.${Algorithm}Cng" -as [type] } else { $null }
+    $hasher = if ($type) { [Activator]::CreateInstance($type) } else { [Security.Cryptography.HashAlgorithm]::Create($Algorithm) }   # RIPEMD160 has no CNG class
+    if (-not $hasher) { throw "Hash algorithm not available: $Algorithm" }
+    $stream = $null
+    try {
+        $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, [IO.FileOptions]::SequentialScan)
+        $current = New-Object byte[] $size; $next = New-Object byte[] $size
+        $count = $stream.Read($current, 0, $size)
+        while ($count -gt 0) {
+            $reading = $stream.ReadAsync($next, 0, $size)
+            [void]$hasher.TransformBlock($current, 0, $count, $null, 0)
+            $count = $reading.GetAwaiter().GetResult()
+            $current, $next = $next, $current
+        }
+        [void]$hasher.TransformFinalBlock($current, 0, 0)
+        [BitConverter]::ToString($hasher.Hash).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $hasher.Dispose()
+    }
+}
+#endregion
+
 #region Image
 function Test-WimHeader {
     # WIM and ESD files start with "MSWIM". Detects error pages downloaded with status 200.
@@ -1511,7 +1554,7 @@ function Assert-ImageHash {
         if ($algorithm -eq 'Auto') { $algorithm = switch ($hash.Length) { 32 { 'MD5' } 40 { 'SHA1' } 64 { 'SHA256' } 96 { 'SHA384' } 128 { 'SHA512' } } }
         if (-not $computed.ContainsKey($algorithm)) {
             Write-InstallLog -Message "Calculating the image $algorithm hash. This may take several minutes..."
-            $computed[$algorithm] = (Get-FileHash -LiteralPath $Path -Algorithm $algorithm).Hash
+            $computed[$algorithm] = Get-HashText -Path $Path -Algorithm $algorithm
         }
         if ($computed[$algorithm] -eq $hash) { Write-InstallLog -Level OK -Message "$algorithm hash verified."; return }
     }
@@ -1616,7 +1659,7 @@ function Get-HttpStatus {
     # Status of the last response: with redirects or authentication there are several.
     param([string]$HeaderFile)
     if (-not (Test-Path -LiteralPath $HeaderFile)) { return 0 }
-    $status = [regex]::Matches("$(Get-Content -LiteralPath $HeaderFile -Raw)", '(?m)^HTTP/\S+\s+(\d{3})')
+    $status = [regex]::Matches([IO.File]::ReadAllText($HeaderFile, [Text.Encoding]::Default), '(?m)^HTTP/\S+\s+(\d{3})')
     if ($status.Count -gt 0) { [int]$status[$status.Count - 1].Groups[1].Value } else { 0 }
 }
 
@@ -1624,7 +1667,7 @@ function Get-FinalUrl {
     # Address that answered, after following the redirects.
     param([Uri]$Url, [string]$HeaderFile)
     if (Test-Path -LiteralPath $HeaderFile) {
-        foreach ($line in @(Get-Content -LiteralPath $HeaderFile)) {
+        foreach ($line in [IO.File]::ReadAllLines($HeaderFile, [Text.Encoding]::Default)) {
             $next = $null
             if ($line -match '^location:\s*(\S+)' -and [Uri]::TryCreate($Url, $Matches[1], [ref]$next)) { $Url = $next }
         }
@@ -1759,7 +1802,7 @@ function Test-UrlImage {
         }
         if ($ShareLink -and $ShareLink.Key) { Unprotect-InternxtFile -Path $sample -Key $ShareLink.Key -Index $ShareLink.Index }
         if (-not (Test-WimHeader -Path $sample)) { Stop-Install -Code 10010 -Message 'The URL does not return a WIM or ESD.' }
-        $text = if (Test-Path -LiteralPath $header) { Get-Content -LiteralPath $header -Raw } else { '' }
+        $text = if (Test-Path -LiteralPath $header) { [IO.File]::ReadAllText($header, [Text.Encoding]::Default) } else { '' }
         $total = [regex]::Matches($text, '(?im)^content-range:\s*bytes\s+\d+-\d+/(\d+)')
         if ($total.Count -eq 0) { $total = [regex]::Matches($text, '(?im)^content-length:\s*(\d+)') }
         if ($total.Count -gt 0) { [long]$total[$total.Count - 1].Groups[1].Value } else { [long]0 }
@@ -1769,6 +1812,8 @@ function Test-UrlImage {
 function Save-UrlImage {
     # Each retry resumes the download from where it stopped.
     param([string]$Url, [string]$Destination)
+    # A file from an earlier run could be another image: only what this run downloads is resumed.
+    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
     for ($attempt = 1; $attempt -le $DownloadRetry; $attempt++) {
         Write-InstallLog -Message "Downloading $(Get-SafeUrl -Url $Url) (attempt $attempt of $DownloadRetry)"
         $option = @("output = `"$($Destination -replace '\\', '/')`"", 'speed-limit = 1024', 'speed-time = 120')
@@ -2547,9 +2592,9 @@ function Get-DriveAnswer {
     $page = Join-Path $env:TEMP ('g-{0}.htm' -f [Guid]::NewGuid().ToString('N'))
     $headerFile = "$page.txt"
     try {
-        $result = Invoke-Curl -Url $Url -SampleFile $page -HeaderFile $headerFile -SampleByte ([long]::MaxValue) -PublicServer -Option @(
-            $(if ($First) { 'range = 0-255'; 'limit-rate = 1M' }), 'silent', 'no-fail', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 5000000',
-            "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($headerFile -replace '\\', '/')`"")
+        $result = Invoke-Curl -Url $Url -SampleFile $page -HeaderFile $headerFile -SampleByte ([long]::MaxValue) -PublicServer -Option (@(if ($First) { 'range = 0-255'; 'limit-rate = 1M' }) + @(
+                'silent', 'no-fail', "max-time = $ImageCheckTimeoutSec", 'max-filesize = 5000000',
+                "output = `"$($page -replace '\\', '/')`"", "dump-header = `"$($headerFile -replace '\\', '/')`""))
         $status = Get-HttpStatus -HeaderFile $headerFile
         if ($status -eq 0) { Stop-Install -Code 10008 -Message "Google Drive did not answer (curl $($result.ExitCode)): $(@($result.Output | Where-Object { $_ -match 'curl:' }) -join ' ')" }
         # Only the headers of the last answer: a redirect has its own.
@@ -4109,7 +4154,7 @@ try {
     $identityText = 'Computer name: {0}. Domain: {1}' -f $(if ($newName) { $newName } else { 'the one in the answer file, or random' }), $(if ($domain) { $domain.Domain } else { 'none' })
     $identityText += '. First boot script: {0}. Wi-Fi networks: {1}' -f $(if ($firstBoot) { $FirstBootScript } else { 'none' }), $windowsWifi.Count
     if ($SsdOverprovision -and -not $plan.ReserveMB -and $plan.Action -ne 'Partition') { Write-InstallLog -Message 'No SSD reserve is left: the disk is not an SSD, or the existing partitioning is kept.' }
-    if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary. $identityText"; return }
+    if (-not $PSCmdlet.ShouldProcess($targetText, $summary)) { Write-InstallLog -Message "Simulation: $targetText -> $summary. $identityText"; exit 0 }   # Not "return": the copy in RAM would give the code of the last tool
     Write-InstallLog -Message "Target: $targetText"
     Write-InstallLog -Message "Action: $summary"
     Write-InstallLog -Message $identityText

@@ -28,7 +28,7 @@
     If anything does not match in WinPE, the installation stops without modifying the disk.
 
     Requirements: Windows 10/11 x64 with UEFI, Windows PowerShell 5.1, and a WinPE built with New-CustomWinPE.ps1.
-    Version     : 2.2.0 (2026-12-31)
+    Version     : 2.2.1 (2027-01-01)
     Author      : <fill in>
 
     Exit codes: the same as Win-Install.ps1. The most common here:
@@ -190,7 +190,8 @@ function Test-BootImage {
     param([string]$Path)
     if (-not (Test-WimHeader -Path $Path)) { return $false }
     $dism = Join-Path $env:SystemRoot 'System32\dism.exe'
-    [bool](& $dism /English /List-Image "/ImageFile:$Path" /Index:1 | Select-String -SimpleMatch '\System32\WinPEBoot.json' -Quiet)
+    $list = [string]::Join("`n", [string[]]@(& $dism /English /List-Image "/ImageFile:$Path" /Index:1))   # Tens of thousands of lines
+    $list.IndexOf('\System32\WinPEBoot.json', [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
 function Mount-BootIso {
@@ -789,7 +790,7 @@ function Install-LocalBoot {
     [IO.File]::Copy($BootImage, $copy, $true)
     [IO.File]::Copy($sdi, (Join-Path $folder 'boot.sdi'), $true)
     Clear-ReadOnly -Path $folder
-    if ((Get-FileHash -LiteralPath $BootImage).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) { Stop-Install -Code 10004 -Message 'The copy of WinPE is damaged. Check the media and the disk.' }
+    if ((Get-HashText -Path $BootImage) -ne (Get-HashText -Path $copy)) { Stop-Install -Code 10004 -Message 'The copy of WinPE is damaged. Check the media and the disk.' }
     $own = Set-BootScriptPath -BootImage $copy -MountDirectory (Join-Path $folder 'mount') -ScriptPath "\$($script:PreparedFolder)\scripts\Win-Install.ps1"
 
     $entries = @()
@@ -953,7 +954,8 @@ try {
         if ($stage) { $stage = Resolve-ImageStage -Target $target -Plan $plan -Source $sources }
         if ($plan.Stage -and -not $stage) { Stop-Install -Code 10016 -Message 'After undoing the previous preparation there is no place for the image. Run the script again' }
     }
-    Remove-PreparedBoot -Letter $target.Letter
+    # Also resumes BitLocker if that preparation suspended it: below, it is suspended and written down again.
+    Undo-Preparation -Letter $target.Letter
     $folder = Get-PreparedDirectory -Letter $target.Letter
     $image = if ($stage) { Save-PreparedImage -Target $target -Stage $stage -Source $sources -FirstBoot $firstBoot } else { $null }
     if ($image -and $domain) { Assert-DomainEdition -Source $image }

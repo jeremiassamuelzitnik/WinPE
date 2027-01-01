@@ -18,7 +18,7 @@
     folder set in ImageSignaturePath. Neither of the two is secret.
 
     Requirements: Windows PowerShell 5.1 with .NET Framework 4.7.2 or later, or PowerShell 7. No elevation needed.
-    Version     : 2.2.0 (2026-12-31)
+    Version     : 2.2.1 (2027-01-01)
     Author      : <fill in>
 
     Exit codes:
@@ -122,6 +122,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:ExitCode = 0
 $script:LogFile = $null
+$script:LogEncoding = New-Object Text.UTF8Encoding($PSVersionTable.PSVersion.Major -lt 6)   # With a byte order mark only in 5.1, as Add-Content does
 $script:Password = $KeyPassword
 $script:SignatureSuffix = '.sig.json'
 
@@ -131,7 +132,7 @@ function Write-SignLog {
         [Parameter(Mandatory = $true)] [string]$Message,
         [ValidateSet('INFO', 'OK', 'WARN', 'ERROR', 'DEBUG')] [string]$Level = 'INFO'
     )
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message) -Encoding UTF8 -WhatIf:$false -Confirm:$false }
+    if ($script:LogFile) { [IO.File]::AppendAllText($script:LogFile, ('{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f [DateTime]::Now, $Level, $Message) + [Environment]::NewLine, $script:LogEncoding) }
     if (@('WARN', 'ERROR') -contains $Level -or ($Console -and $Level -ne 'DEBUG')) {
         $color = switch ($Level) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { 'Gray' } }
         Write-Host $Message -ForegroundColor $color
@@ -277,6 +278,35 @@ function Read-ImageSignature {
     New-Object psobject -Property @{
         File = [string]$data.file; Size = [long]$data.size; HashAlgorithm = [string]$data.hashAlgorithm; Hash = [string]$data.hash
         KeyId = $signer.KeyId; Algorithm = $signer.Algorithm; Payload = $payload; Signatures = $signatures
+    }
+}
+#endregion
+
+#region File hash (this block is identical in Win-Install.ps1, New-CustomWinPE.ps1, and Manage-ImageSigning.ps1)
+function Get-HashText {
+    # The same text as the Hash property of Get-FileHash, but faster with large files: it reads 1 MB at a time, and the next part is read while the
+    # previous one is hashed. In Windows PowerShell 5.1 it uses the cryptography of Windows (CNG). Path must be a full path.
+    param([Parameter(Mandatory = $true)] [string]$Path, [string]$Algorithm = 'SHA256')
+    $size = 1MB
+    $type = if ($PSVersionTable.PSVersion.Major -lt 6) { "System.Security.Cryptography.${Algorithm}Cng" -as [type] } else { $null }
+    $hasher = if ($type) { [Activator]::CreateInstance($type) } else { [Security.Cryptography.HashAlgorithm]::Create($Algorithm) }   # RIPEMD160 has no CNG class
+    if (-not $hasher) { throw "Hash algorithm not available: $Algorithm" }
+    $stream = $null
+    try {
+        $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, [IO.FileOptions]::SequentialScan)
+        $current = New-Object byte[] $size; $next = New-Object byte[] $size
+        $count = $stream.Read($current, 0, $size)
+        while ($count -gt 0) {
+            $reading = $stream.ReadAsync($next, 0, $size)
+            [void]$hasher.TransformBlock($current, 0, $count, $null, 0)
+            $count = $reading.GetAwaiter().GetResult()
+            $current, $next = $next, $current
+        }
+        [void]$hasher.TransformFinalBlock($current, 0, 0)
+        [BitConverter]::ToString($hasher.Hash).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $hasher.Dispose()
     }
 }
 #endregion
@@ -501,7 +531,7 @@ function Add-ImageSignature {
     param([IO.FileInfo]$Image, [psobject]$Signer)
     if (-not (Test-ImageHeader -Path $Image.FullName)) { Stop-Signing -Code 10006 -Message "$($Image.FullName) is not a WIM or ESD." }
     Write-SignLog -Message "Calculating the $HashAlgorithm hash of $($Image.Name). This may take several minutes..."
-    $hash = (Get-FileHash -LiteralPath $Image.FullName -Algorithm $HashAlgorithm).Hash
+    $hash = Get-HashText -Path $Image.FullName -Algorithm $HashAlgorithm
     $data = [ordered]@{
         type = 'win-install-image'; file = $Image.Name; size = $Image.Length; hashAlgorithm = $HashAlgorithm; hash = $hash
         signed = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
@@ -544,7 +574,7 @@ function Test-ImageFile {
         $code = 10008
         if ($signed.Size -ne $Image.Length) { throw 'the size does not match' }
         Write-SignLog -Message "Calculating the $($signed.HashAlgorithm) hash of $($Image.Name). This may take several minutes..."
-        if ((Get-FileHash -LiteralPath $Image.FullName -Algorithm $signed.HashAlgorithm).Hash -ne $signed.Hash) { throw 'the hash does not match' }
+        if ((Get-HashText -Path $Image.FullName -Algorithm $signed.HashAlgorithm) -ne $signed.Hash) { throw 'the hash does not match' }
         $result.Valid = $true; $result.Detail = "$($signed.Algorithm), $($signed.HashAlgorithm)"
         Write-SignLog -Level OK -Message "$($Image.Name): valid signature (key $($signed.KeyId))."
     } catch {

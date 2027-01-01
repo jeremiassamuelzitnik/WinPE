@@ -1,4 +1,4 @@
-Win-Install 2.2.0 - Windows 10/11 installation from WinPE
+Win-Install 2.2.1 - Windows 10/11 installation from WinPE
 
 START HERE: Docs\Win-Install Guide.pdf
 
@@ -12,6 +12,20 @@ Media\     Copy the "scripts" folder to the root of the installation media
            Start-WinReinstall.ps1 - runs in the Windows to be replaced
            FirstBoot.ps1          - runs once in the new Windows (optional)
 Tests\     Automated tests (Pester 4.10.1)
+
+New in 2.2.1
+- Faster checks: the hash of the images and of boot.wim, the log, the headers of
+  the web servers, and the drivers of the builder are now read with .NET instead
+  of with PowerShell commands, with the same results. The gain has not been
+  measured yet. Downloads still use curl.exe.
+- Fixed: a web download could continue a file left by an interrupted
+  installation, and use the wrong image if there was no hash or signature.
+- Fixed: after preparing a reinstallation twice, -Cancel did not resume
+  BitLocker.
+- Fixed: with ImageSignaturePath in a subfolder next to the script, the
+  signatures were not copied when the script moved to RAM or to the disk.
+- Fixed: the exit code of a simulation (-WhatIf) that runs from RAM, and the
+  speed limit when a Google Drive link is checked.
 
 New in 2.2.0
 - Signatures in Internxt: install.wim.sig.json is now looked for in the same
@@ -76,11 +90,12 @@ What it does
   after the download. If the image is downloaded in WinPE, that script warns and
   asks for the index, without checking it.
 
-The automated tests pass, but no complete installation has been validated yet
-on real computers or with a real domain. The downloads from Google Drive, and the
-signatures in shared folders, were tested with a server that imitates those
-services, and not with the real ones. Complete the tests in the guide before
-production use.
+The automated tests passed in 2.2.0. In 2.2.1 they have NOT been run yet: run
+them before using this version (section 9 of the guide). No complete
+installation has been validated yet on real computers or with a real domain. The
+downloads from Google Drive, and the signatures in shared folders, were tested
+with a server that imitates those services, and not with the real ones. Complete
+the tests in the guide before production use.
 
 Never copy the private signing key, or the private key of a server certificate,
 to the installation media. Never write the domain account in any file.

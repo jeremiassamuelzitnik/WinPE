@@ -656,6 +656,21 @@ Describe 'Start-WinReinstall.ps1' {
             [IO.Directory]::Exists($folder) | Should -Be $false
             Assert-MockCalled Invoke-CimMethod -Times ([int]$Own) -Exactly -Scope It -ParameterFilter { $MethodName -eq 'EnableKeyProtectors' }
         }
+        It 'preparing again resumes BitLocker first, so that it is suspended and written down again' {
+            $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Start-WinReinstall.ps1'))
+            $undo = $text.IndexOf('Undo-Preparation -Letter $target.Letter')
+            $undo | Should -BeGreaterThan 0
+            $undo | Should -BeLessThan $text.IndexOf('Suspend-TargetBitLocker -Letter $target.Letter')
+            [IO.File]::WriteAllText((Join-Path $folder 'bitlocker.txt'), '')
+            $script:Protection = 0   # Suspended by the previous preparation
+            Mock Get-BitLockerVolumeInfo { 'volume' }
+            Mock Invoke-CimMethod {
+                if ($MethodName -eq 'EnableKeyProtectors') { $script:Protection = 1 } elseif ($MethodName -eq 'DisableKeyProtectors') { $script:Protection = 0 }
+                New-Object psobject -Property @{ ReturnValue = 0; ProtectionStatus = $script:Protection }
+            }
+            Undo-Preparation -Letter C
+            Suspend-TargetBitLocker -Letter C -RebootCount 2 | Should -Be $true
+        }
         It 'does not change the network or the policies of this Windows' {
             Mock Initialize-Network { }
             Connect-InstallNetwork -Media (New-Object psobject -Property @{ Letter = @() })

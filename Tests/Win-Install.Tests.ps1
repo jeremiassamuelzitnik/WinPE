@@ -258,6 +258,28 @@ Describe 'Win-Install.ps1' {
         }
     }
 
+    Context 'Hash without Get-FileHash' {
+        It '<Algorithm>: the same result, also with an empty file and around the size of each read' -TestCases @('MD5', 'SHA1', 'SHA256', 'SHA384', 'SHA512' | ForEach-Object { @{ Algorithm = $_ } }) {
+            param($Algorithm)
+            $file = Join-Path $TestDrive 'h.bin'
+            foreach ($length in 0, 1, (1MB - 1), 1MB, (1MB + 1), (3MB + 7)) {
+                $data = New-Object byte[] $length
+                (New-Object Random 5).NextBytes($data)
+                [IO.File]::WriteAllBytes($file, $data)
+                Get-HashText -Path $file -Algorithm $Algorithm | Should -BeExactly (Get-FileHash -LiteralPath $file -Algorithm $Algorithm).Hash
+            }
+        }
+        It 'a file that is not there is an error' { { Get-HashText -Path (Join-Path $TestDrive 'missing.bin') } | Should -Throw }
+        It 'the code is the same in the three scripts' {
+            $pattern = '(?s)#region File hash \(this block.*?#endregion'
+            $own = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')), $pattern).Value
+            $own | Should -Not -BeNullOrEmpty
+            foreach ($other in '..\Builder\New-CustomWinPE.ps1', '..\Signing\Manage-ImageSigning.ps1') {
+                [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot $other)), $pattern).Value | Should -BeExactly $own
+            }
+        }
+    }
+
     Context 'Obfuscated credentials' {
         It 'recovers a user name and password with special characters' {
             $secure = New-Object Security.SecureString
@@ -538,6 +560,18 @@ Describe 'Script relocation to RAM' {
         $answer = Get-DefaultUnattend -ScriptDirectory $source
         $copy = Copy-ScriptToMemory -ScriptFile (Join-Path $source 'Win-Install.ps1') -ConfigFile '' -AnswerPath $answer -Destination (Join-Path $TestDrive 'ram2')
         [IO.File]::ReadAllText($copy.Parameter.UnattendPath) | Should -Be 'unattend.xml'
+    }
+    It 'copies the signatures of ImageSignaturePath, next to the script: <Path>' -TestCases @(@{ Path = 'signatures' }, @{ Path = 'signatures/a.wim.sig.json' }) {
+        param($Path)
+        $name = [Guid]::NewGuid().ToString('N')
+        $source = Join-Path $TestDrive $name; [void][IO.Directory]::CreateDirectory((Join-Path $source 'signatures'))
+        [IO.File]::WriteAllText((Join-Path $source 'Win-Install.ps1'), 'x')
+        [IO.File]::WriteAllText((Join-Path (Join-Path $source 'signatures') 'a.wim.sig.json'), 'signature')
+        Mock Get-InstallMedia { New-Object psobject -Property @{ Letter = @() } }
+        $SignatureMode = 'Auto'; $ImageSignaturePath = $Path
+        $ram = Join-Path $TestDrive "$name-ram"
+        [void](Copy-ScriptToMemory -ScriptFile (Join-Path $source 'Win-Install.ps1') -ConfigFile '' -AnswerPath '' -Destination $ram)
+        [IO.File]::ReadAllText((Join-Path (Join-Path $ram 'signatures') 'a.wim.sig.json')) | Should -Be 'signature'
     }
     It 'looks for the unattend file: <Path>' -TestCases @(@{ Path = '/scripts/a.xml'; Expected = 'E:\scripts\a.xml' }, @{ Path = 'X:\t\a.xml'; Expected = 'X:\t\a.xml' }) {
         param($Path, $Expected)
@@ -2252,6 +2286,15 @@ Describe 'Google Drive' {
     }
 
     Context 'Download' {
+        It 'a web download does not resume a file left by an earlier run' {
+            $target = Join-Path $TestDrive 'u.wim'; $script:Try = 0
+            Mock Start-Sleep { }
+            Mock Invoke-Curl { $script:Try++; $script:Requests += [string]($Option -contains 'continue-at = -'); [IO.File]::WriteAllText($target, ('abc' * $script:Try)); New-Object psobject -Property @{ ExitCode = $(if ($script:Try -eq 1) { 18 } else { 0 }); Output = @() } }
+            [IO.File]::WriteAllText($target, 'another image')
+            Save-UrlImage -Url 'https://s/u.wim' -Destination $target
+            [IO.File]::ReadAllText($target) | Should -Be 'abcabc'
+            $script:Requests -join ',' | Should -Be 'False,True'
+        }
         It 'resumes, checks the size, and does not decrypt' {
             $target = Join-Path $TestDrive 'd.wim'; $script:Try = 0
             Mock Start-Sleep { }
@@ -2263,6 +2306,22 @@ Describe 'Google Drive' {
             [IO.File]::ReadAllText($target) | Should -Be 'abcabc'
             $script:Requests -join ',' | Should -Be 'True False,True True'
         }
+    }
+}
+
+Describe 'Google Drive: options of curl' {
+    BeforeAll {
+        if (-not $env:TEMP) { $env:TEMP = [IO.Path]::GetTempPath() }
+        . (Join-Path $PSScriptRoot '..\Media\scripts\Win-Install.ps1')
+        Mock Write-InstallLog { }
+        Mock Invoke-Curl { $script:Options = @($Option); [IO.File]::WriteAllText($HeaderFile, "HTTP/1.1 206 X`r`n`r`n"); New-Object psobject -Property @{ ExitCode = 0; Output = @() } }
+    }
+    It 'each one goes in its own line (First: <First>)' -TestCases @(@{ First = $true }, @{ First = $false }) {
+        param($First)
+        $script:Options = @()
+        [void](Get-DriveAnswer -Url 'https://drive.google.com/x' -First:$First)
+        ($script:Options -ccontains 'range = 0-255') | Should -Be $First
+        ($script:Options -ccontains 'limit-rate = 1M') | Should -Be $First
     }
 }
 
